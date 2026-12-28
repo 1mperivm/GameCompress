@@ -1,0 +1,9 @@
+GameCompress 0.7.0
+Original project code and artwork are released under the MIT license. See LICENSE.
+The Rust packages and their versions are listed in the three Cargo.lock files.
+Packages built by scripts/package.ps1 include THIRD-PARTY.txt with dependency notices.
+PresentMon 2.6.1 x64 is a separate Intel command line tool distributed with
+the release packages. See PresentMon-LICENSE.txt and https://github.com/GameTechDev/PresentMon
+WinFsp is an optional external runtime and is not included.
+Windows, Steam, game and launcher names belong to their respective owners.
+No game files, account data or gameplay traces are included.
