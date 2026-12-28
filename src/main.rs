@@ -5,13 +5,30 @@ mod assets;
 mod chain;
 mod discovery;
 mod display;
+mod drivers;
 mod engine;
+mod fps;
+mod fps_helper;
+mod hud;
+fn hud_pref() -> (bool, u8) {
+    std::fs::read(library::home().join("hud.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<(bool, u8)>(&b).ok())
+        .filter(|&(_, corner)| (1..=4).contains(&corner))
+        .unwrap_or((false, 1))
+}
+fn hud_corner() -> u8 {
+    let (active, corner) = hud_pref();
+    if active { corner } else { 0 }
+}
 mod icons;
 mod library;
 mod monitor;
+mod native_fps;
 mod paint;
 mod play;
 mod protection;
+mod ranges;
 mod resources;
 mod storage;
 mod tuning;
@@ -25,7 +42,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Dwm::DwmSetWindowAttribute,
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::ValidateRect},
     System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -73,16 +90,27 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
         ShowWindow(h, SW_MINIMIZE);
         return 0;
     }
-    if msg == WM_CLOSE {
+    // A minimized window still has WS_VISIBLE. Skip its full-size GDI
+    // backbuffer and Steam artwork without suspending game detection.
+    if msg == WM_PAINT && (IsIconic(h) != 0 || IsWindowVisible(h) == 0) {
+        ValidateRect(h, null());
+        return 0;
+    }
+    if msg == WM_CLOSE || (msg == WM_SIZE && wp == SIZE_MINIMIZED as usize) {
         STATE.with(|v| {
-            if let Ok(mut a) = v.try_borrow_mut() {
-                if let Some(s) = a.as_mut() {
-                    s.art.clear();
-                }
+            if let Ok(a) = v.try_borrow()
+                && let Some(s) = a.as_ref()
+            {
+                s.art.clear();
             }
         });
-        ShowWindow(h, SW_HIDE);
-        return 0;
+        if msg == WM_CLOSE {
+            ShowWindow(h, SW_HIDE);
+            return 0;
+        }
+    }
+    if msg == WM_SIZE && wp == SIZE_RESTORED as usize {
+        repaint(h);
     }
     if msg == WM_NCLBUTTONDOWN {
         return DefWindowProcW(h, msg, wp, lp);
@@ -329,7 +357,56 @@ unsafe fn start() -> anyhow::Result<()> {
     CoUninitialize();
     Ok(())
 }
+/// Run the very same binary as an isolated filesystem worker. The UI can
+/// stay in the tray without carrying a mounted volume or a decoder cache.
+fn vault_command() -> anyhow::Result<std::process::Command> {
+    let exe = std::env::current_exe()?;
+    #[cfg(test)]
+    let exe = exe.with_file_name("GameCompress.exe");
+    let mut command = std::process::Command::new(exe);
+    command.arg("--vault");
+    Ok(command)
+}
+
 fn main() {
+    #[cfg(feature = "qa-steam")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--benchmark-gva")
+    {
+        if let Err(e) = play::benchmark() {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--fps-helper")
+    {
+        if fps_helper::run(std::env::args_os().skip(2)).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--fps-probe")
+    {
+        if let Err(e) = fps_helper::probe() {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        println!("fps_etw_probe=ok");
+        return;
+    }
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--vault") {
+        if let Err(e) = gamevault::run(std::env::args_os().skip(2)) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(result) = discovery::command() {
         if let Err(e) = result {
             eprintln!("{e:#}");

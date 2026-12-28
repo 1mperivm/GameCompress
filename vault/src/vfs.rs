@@ -22,6 +22,7 @@ fn hr(code: i32, what: &str) -> Result<()> {
 struct Backend {
     volume: stream::Volume,
     entries: Vec<(String, u64)>,
+    ids: Vec<usize>,
     bytes: AtomicU64,
     calls: AtomicU64,
     errors: AtomicU64,
@@ -56,56 +57,29 @@ fn send(info: &CF_CALLBACK_INFO, offset: i64, length: i64, buf: Option<&[u8]>) -
     };
     hr(unsafe { CfExecute(&op, &mut params) }, "CfExecute")
 }
-fn fetch(b: &Backend, info: &CF_CALLBACK_INFO, mut off: i64, len: i64) -> Result<()> {
-    ensure!(
-        !info.FileIdentity.is_null() && info.FileIdentityLength == 8 && off >= 0 && len > 0,
-        "Invalid request"
-    );
-    let id = unsafe { info.FileIdentity.cast::<u64>().read_unaligned() } as usize;
-    let (name, size) = b.entries.get(id).context("Unknown placeholder")?;
-    ensure!(
-        *size == info.FileSize as u64 && off < info.FileSize,
-        "Size mismatch"
-    );
-    let end = off
-        .checked_add(len)
-        .context("Invalid range")?
-        .min(info.FileSize);
-    while off < end {
-        let n = (end - off).min(1024 * 1024) as usize;
-        let mut buf = vec![0; n];
-        let node = b.volume.lookup(name).context("Unknown node")?;
-        let got = b.volume.read(node, off as u64, &mut buf)?;
-        ensure!(got == n, "Short read");
-        send(info, off, n as i64, Some(&buf))?;
-        b.calls.fetch_add(1, Ordering::Relaxed);
-        b.bytes.fetch_add(n as u64, Ordering::Relaxed);
-        off += n as i64;
-    }
-    Ok(())
-}
-unsafe extern "system" fn callback(i: *const CF_CALLBACK_INFO, p: *const CF_CALLBACK_PARAMETERS) {
-    if i.is_null() || p.is_null() {
-        return;
-    }
-    let info = unsafe { &*i };
-    let req = unsafe { (*p).Anonymous.FetchData };
-    let Some(b) = BACKEND.get() else { return };
-    let result =
-        std::panic::catch_unwind(|| fetch(b, info, req.RequiredFileOffset, req.RequiredLength));
-    if !matches!(result, Ok(Ok(()))) {
-        if b.errors.fetch_add(1, Ordering::Relaxed) < 4 {
-            eprintln!("Read failure: {result:?}")
-        }
-        let _ = send(info, req.RequiredFileOffset, req.RequiredLength, None);
-    }
-}
+#[path = "requests.rs"]
+mod requests;
+use requests::{callback, cancel_callback};
 struct Projection {
     root: PathBuf,
     key: Option<i64>,
     registered: bool,
     files: Vec<PathBuf>,
     dirs: std::collections::BTreeSet<PathBuf>,
+    session: Option<changes::Session>,
+    committed: bool,
+}
+fn disk_space(root: &Path) -> u64 {
+    let mut available = 0;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            wide(root).as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+    available
 }
 fn backend() -> &'static Backend {
     BACKEND.get().expect("Connected backend")
@@ -115,12 +89,14 @@ impl Projection {
         Self::create(reader::Reader::open(archive)?)
     }
     fn create(reader: reader::Reader) -> Result<Self> {
-        Self::mount(reader, None, None)
+        Self::mount(reader, None, None, None, false)
     }
     fn mount(
         reader: reader::Reader,
         history: Option<&Path>,
         checked_cache: Option<&Path>,
+        session: Option<changes::Session>,
+        local: bool,
     ) -> Result<Self> {
         let mut entries: Vec<_> = reader
             .files
@@ -129,15 +105,18 @@ impl Projection {
             .collect();
         entries.sort();
         let volume = stream::Volume::open(reader)?;
-        if let Some(dir) = history {
-            let _ = volume.warm(dir);
-        }
+        let ids = entries
+            .iter()
+            .map(|(name, _)| volume.lookup(name).context("Unknown node"))
+            .collect::<Result<Vec<_>>>()?;
+
         ensure!(!entries.is_empty(), "Empty archive");
         ensure!(
             BACKEND
                 .set(Backend {
                     volume,
                     entries,
+                    ids,
                     bytes: 0.into(),
                     calls: 0.into(),
                     errors: 0.into()
@@ -159,66 +138,104 @@ impl Projection {
             registered: false,
             files: vec![],
             dirs: Default::default(),
+            session,
+            committed: false,
         };
-        let name = wide("GameVault Local");
-        let ver = wide("0.3");
-        let base = wide(&proj.root);
-        let reg = CF_SYNC_REGISTRATION {
-            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
-            ProviderName: name.as_ptr(),
-            ProviderVersion: ver.as_ptr(),
-            ProviderId: windows_sys::core::GUID::from_u128(0xa32a7850_0df9_439b_b21d_d8f0fa7adcc7),
-            ..Default::default()
-        };
-        let policy = CF_SYNC_POLICIES {
-            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
-            Hydration: CF_HYDRATION_POLICY {
-                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
-                Modifier: CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED,
-            },
-            Population: CF_POPULATION_POLICY {
-                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
-                Modifier: 0,
-            },
-            ..Default::default()
-        };
-        hr(
-            unsafe {
-                CfRegisterSyncRoot(
-                    base.as_ptr(),
-                    &reg,
-                    &policy,
-                    CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
-                )
-            },
-            "Register projection",
-        )?;
-        proj.registered = true;
-        let callbacks = [
-            CF_CALLBACK_REGISTRATION {
-                Type: CF_CALLBACK_TYPE_FETCH_DATA,
-                Callback: Some(callback),
-            },
-            CF_CALLBACK_REGISTRATION {
-                Type: CF_CALLBACK_TYPE_NONE,
-                Callback: None,
-            },
-        ];
-        let mut key = 0;
-        hr(
-            unsafe {
-                CfConnectSyncRoot(
-                    base.as_ptr(),
-                    callbacks.as_ptr(),
-                    std::ptr::null(),
-                    CF_CONNECT_FLAG_NONE,
-                    &mut key,
-                )
-            },
-            "Connect projection",
-        )?;
-        proj.key = Some(key);
+        let available = disk_space(&proj.root);
+        let b = backend();
+        let mut stage = std::collections::HashSet::new();
+        if local {
+            ensure!(
+                available >= b.volume.total,
+                "Не хватает места для полной временной копии игры"
+            );
+        } else if let Some(dir) = history {
+            let p = machine();
+            let cap = (p.free_ram / 64)
+                .clamp(8 << 20, 256 << 20)
+                .min(available / 16);
+            stage.extend(b.volume.startup_files(dir, cap).unwrap_or_default());
+        }
+        let mut prepared = 0u64;
+        let mut staged = 0usize;
+        let timer = Instant::now();
+        if !local {
+            let name = wide("GameVault Local");
+            let ver = wide(env!("CARGO_PKG_VERSION"));
+            let base = wide(&proj.root);
+            let reg = CF_SYNC_REGISTRATION {
+                StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+                ProviderName: name.as_ptr(),
+                ProviderVersion: ver.as_ptr(),
+                ProviderId: windows_sys::core::GUID::from_u128(
+                    0xa32a7850_0df9_439b_b21d_d8f0fa7adcc7,
+                ),
+                ..Default::default()
+            };
+            let policy = CF_SYNC_POLICIES {
+                StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+                Hydration: CF_HYDRATION_POLICY {
+                    // Satisfy the requested range without scheduling the rest
+                    // of a resource as background I/O.
+                    Primary: CF_HYDRATION_POLICY_PARTIAL,
+                    // Allow Windows to keep completed ranges until the view is
+                    // removed. Streaming-only delivery stalled cross-process
+                    // random reads on a 16 MiB test resource.
+                    Modifier: 0,
+                },
+                InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
+                Population: CF_POPULATION_POLICY {
+                    Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                    Modifier: 0,
+                },
+                ..Default::default()
+            };
+            hr(
+                unsafe {
+                    CfRegisterSyncRoot(
+                        base.as_ptr(),
+                        &reg,
+                        &policy,
+                        CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+                    )
+                },
+                "Register projection",
+            )?;
+            proj.registered = true;
+            let callbacks = [
+                CF_CALLBACK_REGISTRATION {
+                    Type: CF_CALLBACK_TYPE_FETCH_DATA,
+                    Callback: Some(callback),
+                },
+                CF_CALLBACK_REGISTRATION {
+                    Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+                    Callback: Some(cancel_callback),
+                },
+                CF_CALLBACK_REGISTRATION {
+                    Type: CF_CALLBACK_TYPE_NONE,
+                    Callback: None,
+                },
+            ];
+            let mut key = 0;
+            hr(
+                unsafe {
+                    CfConnectSyncRoot(
+                        base.as_ptr(),
+                        callbacks.as_ptr(),
+                        std::ptr::null(),
+                        CF_CONNECT_FLAG_NONE,
+                        &mut key,
+                    )
+                },
+                "Connect projection",
+            )?;
+            proj.key = Some(key);
+        }
+        let mut scratch = Vec::new();
         for (i, (path, size)) in backend().entries.iter().enumerate() {
+            if proj.session.as_ref().is_some_and(|s| s.hidden(path)) {
+                continue;
+            }
             let dest = proj.root.join(path);
             let dir = dest.parent().context("Missing parent")?;
             let mut here = proj.root.clone();
@@ -239,24 +256,32 @@ impl Projection {
                 .transpose()?;
             if let Some(meta) = &source {
                 ensure!(meta.is_file() && meta.len() == *size, "Cache changed");
-                // Materialize tiny records and writable sidecars from the verified
-                // archive. Keep client writes as ordinary files after unmount.
-                if *size <= 4096 || !path.to_ascii_lowercase().ends_with(".resource") {
-                    let mut out = File::create_new(&dest)?;
-                    proj.files.push(dest.clone());
-                    let v = &backend().volume;
-                    let id = v.lookup(path).context("Unknown sidecar")?;
-                    let mut offset = 0;
-                    let mut buf = vec![0; (*size).min(256 * 1024) as usize];
-                    while offset < *size {
-                        let count = v.read(id, offset, &mut buf)?;
-                        ensure!(count > 0, "Incomplete cache entry");
-                        out.write_all(&buf[..count])?;
-                        offset += count as u64;
-                    }
-                    out.set_modified(meta.modified()?)?;
-                    continue;
+            }
+            let node = b.ids[i];
+            let sidecar = source.is_some()
+                && (*size <= 4096 || !path.to_ascii_lowercase().ends_with(".resource"));
+            let selected = stage.contains(&node);
+            if local || sidecar || selected {
+                let mut out = tempfile::NamedTempFile::new_in(dir)?;
+                let mut off = 0;
+                scratch.resize((*size).min(1024 * 1024) as usize, 0u8);
+                while off < *size {
+                    let n = b.volume.stage_read(node, off, &mut scratch)?;
+                    ensure!(n != 0, "Short staged read");
+                    out.write_all(&scratch[..n])?;
+                    off += n as u64;
                 }
+                if let Some(m) = source.as_ref() {
+                    out.as_file().set_modified(m.modified()?)?;
+                }
+                out.persist_noclobber(&dest)?;
+                proj.files.push(dest);
+                prepared += size;
+                staged += 1;
+                if selected {
+                    b.volume.staged(node);
+                }
+                continue;
             }
             let short = wide(dest.file_name().context("Bad filename")?);
             let id = i as u64;
@@ -292,7 +317,44 @@ impl Projection {
             hr(ph.Result, "File status")?;
             proj.files.push(dest);
         }
+        if !local && let Some(dir) = history {
+            let _ = b.volume.warm(dir);
+        }
+        println!(
+            "local={} prepared_files={staged} prepared_bytes={prepared} preparation_ms={}",
+            u8::from(local),
+            timer.elapsed().as_millis()
+        );
+        if let Some(s) = &proj.session {
+            s.start(&proj.root)?;
+        }
         Ok(proj)
+    }
+    fn save(&mut self) -> Result<usize> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(0);
+        };
+        let registered = self.registered;
+        let unchanged = |path: &Path, name: &str| {
+            if path.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                let mut f = File::open(path)?;
+                return backend().volume.matches_contents(name, &mut f);
+            }
+            ensure!(registered, "Unexpected reparse point in local session");
+            untouched(path, name)
+        };
+        let count = session.commit(&self.root, &backend().entries, unchanged, || {
+            backend().errors.load(Ordering::Relaxed) == 0
+        })?;
+        for name in session.recorded() {
+            let p = self.root.join(name);
+            for d in p.ancestors().skip(1).take_while(|d| *d != self.root) {
+                self.dirs.insert(d.to_owned());
+            }
+            self.files.push(p);
+        }
+        self.committed = true;
+        Ok(count)
     }
     fn stats(&self) {
         let b = backend();
@@ -312,6 +374,45 @@ impl Projection {
             b.errors.load(Ordering::Relaxed)
         );
     }
+}
+// Read the identity without opening the data stream. A renamed or rewritten
+// placeholder is a real edit even when the original and new sizes are equal.
+fn untouched(path: &Path, name: &str) -> Result<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let meta = path.symlink_metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    let f = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut buf = [0u64; 16];
+    let mut n = 0;
+    hr(
+        unsafe {
+            CfGetPlaceholderInfo(
+                f.as_raw_handle(),
+                CF_PLACEHOLDER_INFO_BASIC,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut n,
+            )
+        },
+        "Session file is not a local placeholder",
+    )?;
+    let info = unsafe { &*buf.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>() };
+    ensure!(
+        info.FileIdentityLength == 8
+            && n as usize >= offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity) + 8,
+        "Unknown session file identity"
+    );
+    let id = unsafe { info.FileIdentity.as_ptr().cast::<u64>().read_unaligned() } as usize;
+    Ok(info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC
+        && backend()
+            .entries
+            .get(id)
+            .is_some_and(|(path, size)| *size == meta.len() && path.to_lowercase() == name))
 }
 fn verified_copy(path: &Path, root: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
@@ -350,7 +451,7 @@ impl Drop for Projection {
                 CfDisconnectSyncRoot(key);
             }
         }
-        for path in &self.files {
+        for path in self.files.iter().filter(|_| self.registered) {
             let mut fd = WIN32_FIND_DATAW::default();
             let h = unsafe { FindFirstFileW(wide(path).as_ptr(), &mut fd) };
             if h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
@@ -361,7 +462,13 @@ impl Drop for Projection {
                     CfGetPlaceholderStateFromAttributeTag(fd.dwFileAttributes, fd.dwReserved0)
                 };
                 let mask = CF_PLACEHOLDER_STATE_PLACEHOLDER | CF_PLACEHOLDER_STATE_IN_SYNC;
-                if state != u32::MAX && state & mask == mask {
+                if state != u32::MAX
+                    && state & mask == mask
+                    && (self.session.is_none()
+                        || path.strip_prefix(&self.root).is_ok_and(|rel| {
+                            untouched(path, &rel.to_string_lossy().to_lowercase()).unwrap_or(false)
+                        }))
+                {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -380,7 +487,13 @@ impl Drop for Projection {
         // Windows can materialize a plain file when unregistering a sync root.
         // Never remove modified files or anything added by a game.
         for path in &self.files {
-            if verified_copy(path, &self.root) {
+            let saved = self.committed
+                && path.strip_prefix(&self.root).is_ok_and(|rel| {
+                    self.session
+                        .as_ref()
+                        .is_some_and(|s| s.verified(path, &rel.to_string_lossy()))
+                });
+            if saved || verified_copy(path, &self.root) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -389,6 +502,12 @@ impl Drop for Projection {
         }
         if self.root.exists() && fs::remove_dir(&self.root).is_err() {
             eprintln!("Kept local changes in {}", self.root.display())
+        } else if self.committed && matches!(self.root.try_exists(), Ok(false)) {
+            if let Some(s) = &self.session {
+                if let Err(e) = s.complete() {
+                    eprintln!("Session cleanup failed: {e}")
+                }
+            }
         }
     }
 }
@@ -398,6 +517,10 @@ pub fn probe(archive: &Path) -> Result<()> {
     proj.stats();
     let (name, size) = backend().entries.iter().max_by_key(|e| e.1).unwrap();
     let mut f = File::open(proj.root.join(name))?;
+    println!(
+        "on_open_transferred={}",
+        backend().bytes.load(Ordering::Relaxed)
+    );
     for off in [0, size / 2, size.saturating_sub(65541)] {
         let n = 65541.min((size - off) as usize);
         let mut from_archive = vec![0; n];
@@ -452,7 +575,10 @@ pub(super) fn matches_install(reader: &reader::Reader, original: &Path) -> Resul
     Ok(())
 }
 pub fn serve(archive: &Path, signal: &Path, original: Option<&Path>) -> Result<()> {
-    serve_mode(archive, signal, original, false)
+    serve_mode(archive, signal, original, View::Probe)
+}
+pub fn serve_game(archive: &Path, signal: &Path, original: Option<&Path>) -> Result<()> {
+    serve_mode(archive, signal, original, View::Game)
 }
 pub fn serve_cache(archive: &Path, signal: &Path, original: &Path) -> Result<()> {
     ensure!(
@@ -461,9 +587,22 @@ pub fn serve_cache(archive: &Path, signal: &Path, original: &Path) -> Result<()>
             .is_some_and(|s| s.eq_ignore_ascii_case("cache")),
         "Expected cache folder"
     );
-    serve_mode(archive, signal, Some(original), true)
+    serve_mode(archive, signal, Some(original), View::Cache)
 }
-fn serve_mode(archive: &Path, signal: &Path, original: Option<&Path>, cache: bool) -> Result<()> {
+pub fn serve_local(archive: &Path, signal: &Path, original: Option<&Path>) -> Result<()> {
+    serve_mode(archive, signal, original, View::Local)
+}
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Probe,
+    Game,
+    Local,
+    Cache,
+}
+fn serve_mode(archive: &Path, signal: &Path, original: Option<&Path>, mode: View) -> Result<()> {
+    let cache = mode == View::Cache;
+    let writable = matches!(mode, View::Game | View::Local);
+    let local = mode == View::Local;
     ensure!(!signal.try_exists()?, "Control file already exists");
     let reader = reader::Reader::open(archive)?;
     if let Some(dir) = original {
@@ -471,7 +610,18 @@ fn serve_mode(archive: &Path, signal: &Path, original: Option<&Path>, cache: boo
     }
     let history = PathBuf::from(env::var_os("LOCALAPPDATA").context("LocalAppData")?)
         .join(r"GameVault\History");
-    let proj = Projection::mount(reader, Some(&history), original.filter(|_| cache))?;
+    let session = if writable {
+        Some(changes::Session::open(archive, reader.key())?)
+    } else {
+        None
+    };
+    let mut proj = Projection::mount(
+        reader,
+        Some(&history),
+        original.filter(|_| cache),
+        session,
+        local,
+    )?;
     let mut f = File::create_new(signal)?;
     f.write_all(proj.root.to_string_lossy().as_bytes())?;
     f.sync_all()?;
@@ -501,10 +651,16 @@ fn serve_mode(archive: &Path, signal: &Path, original: Option<&Path>, cache: boo
         thread::sleep(Duration::from_millis(350))
     }
     let root = proj.root.clone();
+    let changes = proj
+        .save()
+        .with_context(|| format!("Проверьте файлы сеанса в {}", root.display()))?;
     proj.stats();
+    println!("{}", backend().volume.stats());
     drop(proj);
     let b = backend();
-    let _ = b.volume.save(&history);
+    if !local && b.errors.load(Ordering::Relaxed) == 0 {
+        let _ = b.volume.save(&history);
+    }
     if cache && root.exists() {
         println!("changes={}", root.display());
         println!("errors={} cleaned=0", b.errors.load(Ordering::Relaxed));
@@ -515,7 +671,10 @@ fn serve_mode(archive: &Path, signal: &Path, original: Option<&Path>, cache: boo
         "Остались изменённые или занятые файлы. Проверьте {}",
         root.display()
     );
-    println!("errors={} cleaned=1", b.errors.load(Ordering::Relaxed));
+    println!(
+        "errors={} cleaned=1 changes={changes}",
+        b.errors.load(Ordering::Relaxed)
+    );
     Ok(())
 }
 

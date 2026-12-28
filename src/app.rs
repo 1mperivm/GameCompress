@@ -1,5 +1,5 @@
 use crate::{
-    display,
+    display, drivers,
     engine::{self, Job, Work},
     library::{self, Game},
     monitor, wide,
@@ -21,6 +21,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 pub const READY: u32 = WM_APP + 22;
+pub const SETTINGS: u8 = 5; // Tab 4 is the expanded overview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Tab(u8),
@@ -53,6 +54,11 @@ pub enum Action {
     Deep,
     Change,
     Test,
+    NativeFps(bool),
+    AutoFps,
+    TailFps,
+    FpsUac,
+    HudCorner(u8),
     Launch,
     Cancel,
     Forget,
@@ -70,20 +76,37 @@ pub enum Action {
     Archive(&'static str),
     Vault(&'static str),
     Dense,
+    CheckDokan,
+    InstallDokan,
+    ProbeDokan,
+    CheckLauncher,
+    UpdateLauncher,
+    Diagnostics,
 }
 pub struct Hotspot(pub RECT, pub Action);
 enum Done {
     Archive(String),
+    Measured(usize, String, Result<monitor::Stats>),
     Prepared(usize),
     Archived(usize, String),
     RestoreOffer(usize, String),
     Unpacked(usize, bool, String),
     Library(Vec<Game>),
     Profile(usize, Game, Result<String>),
+    FpsError(usize, String),
     System(Vec<(String, String)>),
+    Dokan(Result<drivers::Status>),
+    Settings(Result<String>),
     Link(Game),
     Error(String),
     Progress(String),
+}
+fn game_finished(i: usize, msg: String, trial: Option<crate::fps::Trial>) -> Done {
+    if let Some(t) = trial {
+        Done::Measured(i, msg, t.result())
+    } else {
+        Done::Archive(msg)
+    }
 }
 pub struct App {
     pub art: crate::paint::Art,
@@ -99,9 +122,14 @@ pub struct App {
     pub hits: Vec<Hotspot>,
     pub pointer: (i32, i32),
     pub system: Vec<(String, String)>,
+    pub dokan: Option<drivers::Status>,
+    pub diagnostic: String,
     pub screens: Vec<display::Screen>,
     pub config: Option<display::Screen>,
+    pub tail_fps: bool,
     pub armed: Option<usize>,
+    armed_at: Instant,
+    armed_pid: Option<u32>,
     watcher: Option<monitor::Watcher>,
     session: Option<crate::protection::Session>,
     pub active: Option<usize>,
@@ -117,6 +145,8 @@ pub struct App {
     session_counted: bool,
     checkpoint: Instant,
     pub auto: bool,
+    pub fps_uac: bool,
+    pub hud: (bool, u8),
 }
 fn question(hwnd: HWND, msg: &str) -> bool {
     unsafe {
@@ -191,9 +221,14 @@ impl App {
             hits: vec![],
             pointer: (-1, -1),
             system: vec![],
+            dokan: None,
+            diagnostic: String::new(),
             screens: display::all(),
             config,
+            tail_fps: false,
             armed: None,
+            armed_at: Instant::now(),
+            armed_pid: None,
             watcher: None,
             session: None,
             active: None,
@@ -209,6 +244,8 @@ impl App {
             session_counted: false,
             checkpoint: Instant::now(),
             auto,
+            fps_uac: crate::native_fps::allow_uac(),
+            hud: crate::hud_pref(),
         })
     }
     pub fn save(&mut self) {
@@ -229,6 +266,8 @@ impl App {
                     },
                     None,
                 );
+            } else if self.armed.is_some() && !self.busy {
+                SetTimer(h, 1, 1000, None);
             } else if self.games.iter().any(|g| g.watch && g.link.is_none()) {
                 SetTimer(h, 1, 5000, None);
             } else {
@@ -272,6 +311,25 @@ impl App {
             });
             send(result.unwrap_or_else(|e| Done::Error(format!("{e:#}"))));
         });
+    }
+    fn settings_work(
+        &mut self,
+        h: HWND,
+        status: &str,
+        job: impl FnOnce() -> Done + Send + 'static,
+    ) {
+        self.packing = true; // These jobs do not support cancellation via the status bar.
+        self.diagnostic = status.into();
+        self.work(h, status, move |_, _| Ok(job()));
+    }
+    fn settings_result(&mut self, result: Result<String>) {
+        self.diagnostic = result.unwrap_or_else(|e| format!("Ошибка · {e:#}"));
+        self.status = self.diagnostic.clone();
+    }
+    pub fn can_install_dokan(&self) -> bool {
+        self.dokan
+            .as_ref()
+            .is_some_and(|s| s.can_install && (s.installed.is_none() || s.available.is_some()))
     }
     pub fn done(&mut self, h: HWND) {
         let mut next = None;
@@ -337,11 +395,26 @@ impl App {
                         Err(e) => self.error(h, &format!("{e:#}")),
                     }
                 }
+                Done::FpsError(i, message) => {
+                    // A permission denial must not bring a modal window over a game.
+                    self.status = format!("Замер FPS не сохранён · {message}");
+                    self.diagnostic = format!("{} · {}", self.games[i].name, self.status);
+                    self.timer(h);
+                }
                 Done::System(rows) => {
                     self.system = rows;
                     self.screens = display::all();
                     self.status = "Конфигурация загружена из Windows".into();
                 }
+                Done::Dokan(result) => {
+                    let message = result.map(|s| {
+                        let message = s.message.clone();
+                        self.dokan = Some(s);
+                        message
+                    });
+                    self.settings_result(message);
+                }
+                Done::Settings(result) => self.settings_result(result),
                 Done::Archived(i, msg) => {
                     self.games[i].plan = None;
                     self.games[i].watch = false;
@@ -379,6 +452,27 @@ impl App {
                     }
                 }
                 Done::Prepared(i) => next = Some((i, Action::RunPrepared)),
+                Done::Measured(i, msg, result) => {
+                    self.games[i].fps_attempted[1] = true;
+                    match result {
+                        Ok(stats) => {
+                            self.status = format!(
+                                "{msg}  ·  {:.1} FPS  ·  1% low {:.1}",
+                                stats.avg, stats.low
+                            );
+                            self.games[i].after = Some(stats);
+                            if self.idx == i {
+                                self.tab = 1;
+                            }
+                        }
+                        Err(e) => {
+                            self.status = format!("Замер не сохранён · {e}");
+                            self.diagnostic = format!("{msg}\n\nЗамер не сохранён. {e:#}");
+                        }
+                    }
+                    self.save();
+                    self.timer(h);
+                }
                 Done::Archive(msg) => self.status = msg,
                 Done::Error(s) => self.error(h, &s),
             }
@@ -444,6 +538,13 @@ impl App {
     }
     pub fn tick(&mut self, h: HWND) {
         let now = Instant::now();
+        if self.armed.is_some() && self.armed_at.elapsed().as_secs() >= 300 {
+            self.armed = None;
+            self.armed_pid = None;
+            self.status =
+                "Время ожидания замера истекло. Повтор доступен на вкладке «До и после».".into();
+            self.timer(h);
+        }
         let dt = now.duration_since(self.last).as_secs().min(6);
         self.last = now;
         if let Some((root, code)) = self
@@ -502,27 +603,19 @@ impl App {
                         self.status = format!("Поиск завершён · {e}")
                     }
                 }
-                if !failed && let Some(w) = &mut chain.resource_watch {
-                    let managed = crate::resources::active(&self.games[i]);
-                    let ready = w.poll(&l, &chain.family, continuing && chain.game.is_some());
-                    if managed {
-                        if !continuing {
-                            chain.game = None;
-                        }
-                        if ready && !self.busy && !l.download.pending() && l.scan.is_some() {
-                            chain.end(&mut l);
-                            continuing = false;
-                            l.evidence =
-                                "Все процессы закрыты · проверяем обновлённые ресурсы".into();
-                            self.games[i].link = Some(l.clone());
-                            self.pack_assets(h, i);
-                        } else if ready && (l.download.pending() || l.scan.is_none()) {
-                            chain.end(&mut l);
-                            continuing = false;
-                            self.status="Сеанс не подтверждён или загрузка не завершена · файлы оставлены на месте".into();
-                        } else {
-                            continuing = true;
-                        }
+                if !failed && !continuing && crate::resources::active(&self.games[i]) {
+                    if !chain.exited {
+                        self.status =
+                            "Запуск игры не подтверждён · ресурсы оставлены на месте".into();
+                    } else if !chain.resource_watch.as_ref().is_some_and(|w| w.ready) || self.busy {
+                        continuing = true;
+                    } else if crate::discovery::candidate(&l) {
+                        l.evidence = "Игра закрыта · проверяем обновлённые ресурсы".into();
+                        self.games[i].link = Some(l.clone());
+                        self.pack_assets(h, i);
+                    } else {
+                        self.status =
+                            "Проверка или загрузка не завершена · файлы оставлены на месте".into();
                     }
                 }
                 let changed = old != l.pending
@@ -553,16 +646,31 @@ impl App {
         let active = fg.and_then(|(pid, p)| {
             self.games
                 .iter()
-                .position(|g| g.link.is_none() && g.watch && library::under(&p, &g.root))
+                .enumerate()
+                .position(|(i, g)| {
+                    g.link.is_none()
+                        && (g.watch
+                            || (!self.busy && self.armed == Some(i) && !crate::storage::exists(g)))
+                        && library::under(&p, &g.root)
+                })
                 .map(|i| (i, pid))
         });
+        if !self.busy && self.armed.is_none() {
+            if let Some((i, _)) = active {
+                let g = &self.games[i];
+                if g.watch && !crate::storage::exists(g) && g.first_measurement(g.changed()) {
+                    self.arm_fps(h, i);
+                }
+            }
+        }
         if self.watcher.as_ref().is_some_and(|t| {
             !active.is_some_and(|(i, pid)| t.pid == pid && self.games[i].root == t.root)
         }) {
             self.finish_observation()
         }
         if let Some((i, pid)) = active {
-            if self.watcher.is_none() && !self.busy {
+            if self.watcher.is_none() && !self.busy && self.games[i].watch && self.armed != Some(i)
+            {
                 self.watcher = monitor::Watcher::start(&self.games[i], pid);
                 if self.watcher.is_none() {
                     let g = &mut self.games[i];
@@ -580,6 +688,13 @@ impl App {
             if self.session.as_ref().is_none_or(|v| v.pid != pid) {
                 self.session = crate::protection::Session::start(&self.games[i], pid)
             }
+        }
+        let current_pid = active
+            .filter(|(i, _)| self.armed == Some(*i))
+            .map(|(_, pid)| pid);
+        if current_pid != self.armed_pid {
+            self.armed_pid = current_pid;
+            self.since = now;
         }
         let idx = active.map(|a| a.0);
         if idx != self.active {
@@ -601,6 +716,10 @@ impl App {
             }
             if !self.busy && self.armed == Some(i) && self.since.elapsed().as_secs() >= 15 {
                 self.armed = None;
+                let after = self.games[i].changed();
+                self.games[i].fps_attempted[after as usize] = true;
+                self.save();
+                self.timer(h);
                 if let Some(id) = &self.games[i].screen_id {
                     if *id != display::current().id {
                         self.status="Игра на другом экране. Перенесите её на выбранный монитор и повторите замер.".into();
@@ -612,15 +731,37 @@ impl App {
                 let mut game = self.games[i].clone();
                 self.work(
                     h,
-                    "Записываем кадры и обращения к файлам…",
+                    "Записываем время кадров…",
                     move |stop, n| {
-                        let res = monitor::capture(&mut game, pid, stop, n);
-                        Ok(Done::Profile(i, game, res))
+                        Ok(match monitor::capture(&mut game, pid, stop, n) {
+                            Ok(msg) => Done::Profile(i, game, Ok(msg)),
+                            Err(e) => Done::FpsError(i, format!("{e:#}")),
+                        })
                     },
                 );
             }
         }
         repaint(h)
+    }
+    fn arm_fps(&mut self, h: HWND, i: usize) {
+        self.finish_observation();
+        self.armed = Some(i);
+        self.armed_pid = None;
+        self.armed_at = Instant::now();
+        self.since = self.armed_at;
+        self.timer(h);
+        self.status = format!(
+            "{} · замер 90 с начнётся после 15 с в фокусе",
+            self.games[i].name
+        );
+    }
+    fn take_trial(&mut self, h: HWND, i: usize) -> Option<crate::fps::Trial> {
+        if self.armed != Some(i) && !self.games[i].first_measurement(true) {
+            return None;
+        }
+        self.armed = None;
+        self.timer(h);
+        Some(crate::fps::Trial::new(&self.games[i]))
     }
     fn play_archive(&mut self, h: HWND, i: usize) -> Result<()> {
         let Some(g) = self.games.get_mut(i) else {
@@ -632,7 +773,7 @@ impl App {
                 && g.protection().is_none()
                 && g.link.is_none()
                 && g.workshop_owner.is_none(),
-            "Виртуальный запуск отключён для защищённых игр, ярлыков и мастерской."
+            "Запуск из GVA отключён для защищённых игр, ярлыков и мастерской."
         );
         let Some(archive) = choose_file(h, false, true, true) else {
             return Ok(());
@@ -650,31 +791,38 @@ impl App {
             None
         };
         let method = if g.steam.is_some() {
-            "После сверки с архивом временно переместим оригинал внутри steamapps\\common и подключим виртуальную папку на его место. После выхода вернём оригинал. Не завершайте GameCompress принудительно. При сбое см. файл RECOVERY.txt в папке .gva-* рядом с игрой."
+            "После сверки с архивом временно переместим оригинал внутри steamapps\\common и подключим рабочую папку на его место. После выхода вернём оригинал. Не завершайте GameCompress принудительно. При сбое см. файл RECOVERY.txt в папке .gva-* рядом с игрой."
         } else {
-            "Запустим EXE во временной виртуальной папке. Установленная папка не изменится."
+            "Запустим EXE во временной папке. Установленная папка не изменится."
         };
         if !question(
             h,
             &format!(
-                "Экспериментальный запуск «{}» из GVA?\n\n{method}\n\nТолько для игр без античита и активных обновлений. Во время игры Windows может временно разместить на диске данные размером до всей игры. После выхода неизменённые копии удаляются. Не используйте этот режим для игр с сохранениями в папке установки.",
+                "Экспериментальный запуск «{}» из GVA?\n\nДля запуска игр из GVA требуется драйвер Dokan. Проверить версию или установить драйвер можно на вкладке «Настройки».\n\n{method}\n\nПосле выхода изменения внутри игры сохраняются рядом с архивом в папке .gva.changes. Храните её вместе с GVA. Сделайте отдельную копию важных сохранений.\n\nВ адаптивном режиме локально сохраняются частоты чтения участков игры.\nТолько для игр без античита и активных обновлений.",
                 g.name
             ),
         ) {
             return Ok(());
         }
         let game = g.clone();
+        crate::drivers::require()?;
+        self.finish_observation();
+        let trial = self.take_trial(h, i);
         self.packing = true;
         self.work(
             h,
             "Сверяем архив с игрой перед подключением…",
             move |_, progress| {
-                Ok(Done::Archive(crate::play::run(
-                    &game,
-                    &archive,
-                    exe.as_deref(),
-                    progress,
-                )?))
+                let msg =
+                    crate::play::run(&game, &archive, exe.as_deref(), progress, trial.as_ref())?;
+                let mut done = game_finished(i, msg, trial);
+                if let Done::Measured(_, _, Ok(stats)) = &mut done {
+                    stats.trial_bytes = archive.metadata().ok().and_then(|meta| {
+                        meta.len()
+                            .checked_add(gamevault::changes_bytes(&archive).ok()?)
+                    });
+                }
+                Ok(done)
             },
         );
         Ok(())
@@ -703,6 +851,21 @@ impl App {
             unsafe {
                 PostMessageW(h, WM_APP + 24, 0, 0);
             }
+            return Ok(());
+        }
+        if a == Tab(SETTINGS) || (a == Refresh && self.tab == SETTINGS) {
+            self.tab = SETTINGS;
+            if self.dokan.is_none() || (a == Refresh && !self.busy) {
+                let local = drivers::status();
+                if self.diagnostic.is_empty() || a == Refresh {
+                    self.diagnostic = local.message.clone();
+                }
+                self.dokan = Some(local);
+            }
+            return Ok(());
+        }
+        if a == Diagnostics {
+            info(h, &self.diagnostic);
             return Ok(());
         }
         if self.chain.is_some()
@@ -757,25 +920,58 @@ impl App {
             );
             if matches!(a, Launch | PlayArchive) && !crate::storage::updating(g) {
                 let game = g.clone();
+                crate::drivers::require()?;
                 self.finish_observation();
+                let trial = self.take_trial(h, i);
                 self.packing = true;
                 self.work(
                     h,
-                    "Проверяем GVA и версию Steam…",
+                    "Проверяем GVA, сохранения и версию Steam…",
                     move |_, progress| {
-                        Ok(match crate::storage::start(&game, progress) {
-                            Ok(msg) => Done::Archive(msg),
-                            Err(e) => Done::RestoreOffer(i, format!("{e:#}")),
-                        })
+                        Ok(
+                            match crate::storage::start(&game, progress, trial.as_ref()) {
+                                Ok(msg) => game_finished(i, msg, trial),
+                                Err(e) => Done::RestoreOffer(i, format!("{e:#}")),
+                            },
+                        )
                     },
                 );
                 return Ok(());
             }
         }
         match a {
+            CheckDokan => self.settings_work(
+                h,
+                "Проверяем обновления Dokan…",
+                || Done::Dokan(drivers::check()),
+            ),
+            InstallDokan if self.can_install_dokan() => self.settings_work(
+                h,
+                "Проверяем установщик Dokan…",
+                || Done::Dokan(drivers::install()),
+            ),
+            ProbeDokan if self.dokan.as_ref().is_some_and(|s| s.installed.is_some()) => {
+                if let Some(src) = choose_file(h, false, true, true) {
+                    self.settings_work(
+                        h,
+                        "Проверяем чтение GVA через Dokan…",
+                        move || Done::Settings(drivers::probe(&src)),
+                    );
+                }
+            }
+            CheckLauncher => self.settings_work(
+                h,
+                "Проверяем обновления GameCompress…",
+                || Done::Settings(drivers::check_launcher()),
+            ),
+            UpdateLauncher => self.settings_work(
+                h,
+                "Проверяем обновление GameCompress…",
+                || Done::Settings(drivers::update_launcher()),
+            ),
             Help => info(
                 h,
-                "1. Отметьте игры для записи файлов ETW. Игра в фокусе проверяется раз в 5 секунд. Учитываются успешные записи от минуты, нужны 3 запуска и 2 часа. Открытия и чтения видны не всегда.\n\n2. Нажмите «Замер 90 с», откройте игру и повторите одну сцену. Запись начнётся через 15 секунд в фокусе. Для ETW нужны дополнительные права. Тест можно повторять. Рекомендуем 3 сеанса и 2 часа игры.\n\n3. Закройте игру. Выполните анализ и подтвердите сжатие. После него повторите замер. Сверьте частоту, настройки и сцену. Нажмите «Распаковать», чтобы убрать наше сжатие.\n\nКрестик прячет окно. Выход — через меню значка в трее. Данные хранятся локально.",
+                "1. Отметьте игры для записи файлов ETW. Игра в фокусе проверяется раз в 5 секунд. Учитываются успешные записи от минуты, нужны 3 запуска и 2 часа. Открытия и чтения видны не всегда.\n\n2. Режим Rust записывает 90 секунд после 15 секунд в фокусе один раз до и один раз после сжатия. На вкладке «До и после» можно выключить автозамер или повторить тест вручную. Для ETW могут потребоваться дополнительные права.\n\n3. Закройте игру. Выполните анализ и подтвердите сжатие. После него повторите замер. Сверьте частоту, настройки и сцену. Нажмите «Распаковать», чтобы убрать наше сжатие.\n\nКрестик прячет окно. Выход — через меню значка в трее. Данные хранятся локально.",
             ),
             Tab(t) => {
                 self.tab = t;
@@ -826,7 +1022,7 @@ impl App {
                     self.idx = n;
                     self.screen_page = 0;
                     self.config = self.games.get(n).and_then(display::cs2);
-                    if self.tab == 2 || self.tab == 4 {
+                    if matches!(self.tab, 2 | 4 | SETTINGS) {
                         self.tab = 0
                     }
                 }
@@ -917,9 +1113,70 @@ impl App {
                 }
                 self.auto = !self.auto;
             }
+            FpsUac => {
+                let next = !self.fps_uac;
+                if next
+                    && !question(
+                        h,
+                        "Разрешить запрос UAC для встроенного замера FPS, если Windows закрывает доступ к ETW?\n\nПри начале замера подтвердите запуск модуля GameCompress и вернитесь к игре. Повышенные права получит только сборщик событий. Игра и основной лаунчер останутся с обычными правами.",
+                    )
+                {
+                    return Ok(());
+                }
+                library::save(&library::home().join("fps-uac.json"), &next)?;
+                self.fps_uac = next;
+                self.diagnostic = if next {
+                    "При отказе ETW только модуль FPS запросит права через UAC."
+                } else {
+                    "Запросы UAC для FPS отключены."
+                }
+                .into();
+            }
+            HudCorner(c) => {
+                let next = if c == 0 {
+                    (!self.hud.0, self.hud.1)
+                } else {
+                    (true, c.clamp(1, 4))
+                };
+                library::save(&library::home().join("hud.json"), &next)?;
+                self.hud = next;
+                self.status = if next.0 {
+                    "FPS и 1% low будут видны во время замера Rust в оконном режиме."
+                } else {
+                    "Счётчик поверх игры выключен."
+                }
+                .into();
+            }
+            TailFps => self.tail_fps = !self.tail_fps,
+            AutoFps => {
+                let g = &mut self.games[i];
+                g.fps_auto_off = !g.fps_auto_off;
+                if g.fps_auto_off && self.armed == Some(i) {
+                    self.armed = None;
+                    self.timer(h);
+                }
+                self.save();
+            }
+            NativeFps(native) => {
+                if let Some(g) = self.games.get_mut(i) {
+                    ensure!(
+                        self.armed != Some(i),
+                        "Отмените ожидание замера, чтобы сменить способ записи."
+                    );
+                    g.fps_presentmon = !native;
+                    self.status=if native{"Rust · FPS и время между вызовами Present в DirectX, без замера задержки клика."}else{"PresentMon · FPS и доступные метрики задержки."}.into();
+                    self.save();
+                }
+            }
             Dense => {
                 if let Some(g) = self.games.get_mut(i) {
                     g.dense = !g.dense;
+                    self.status = if g.dense {
+                        "Все файлы · плотное сжатие до 256 КиБ"
+                    } else {
+                        "При упаковке только часто читаемые участки получат блоки 32 КиБ"
+                    }
+                    .into();
                     self.save()
                 }
             }
@@ -931,7 +1188,7 @@ impl App {
                 match a {
                     CompressAssets => {
                         ensure!(
-                            crate::discovery::candidate(&l),
+                            self.chain.is_none() && crate::discovery::candidate(&l),
                             "Сначала запустите ярлык из GameCompress и дождитесь завершения загрузки и сканирования"
                         );
                         let g = &self.games[i];
@@ -939,7 +1196,7 @@ impl App {
                         if question(
                             h,
                             &format!(
-                                "Включить перенос .resource в GVA для «{}»?\n\n{}\n\nТолько для повторно скачиваемого кэша. После полной сверки выбранные файлы будут удалены, архив сохранится в {}. Не используйте для личных файлов.\n\nВсегда запускайте этот ярлык через GameCompress. Перед открытием вернём ресурсы, после закрытия игры, лаунчера и обновлятора подождём 30 секунд и снова сожмём. Для отключения выберите «Вернуть файлы».\n\nПродолжить?",
+                                "Включить перенос .resource в GVA для «{}»?\n\n{}\n\nТолько для повторно скачиваемого кэша. После полной сверки выбранные файлы будут удалены, архив сохранится в {}. Не используйте для личных файлов.\n\nВсегда запускайте этот ярлык через GameCompress. Перед открытием вернём ресурсы. Повторное сжатие возможно только после подтверждённого выхода из привязанной игры, закрытия лаунчера и 30 секунд без обновлений. Если игра не распознана, файлы останутся на месте. Для отключения выберите «Вернуть файлы».\n\nПродолжить?",
                                 g.name,
                                 root.display(),
                                 g.file("resources").display()
@@ -989,7 +1246,7 @@ impl App {
                                 .is_some_and(|n| n.eq_ignore_ascii_case("Majestic Launcher.exe"))
                             && question(
                                 h,
-                                "Записать обращения Majestic и GTA к контейнерам и метаданным на этом запуске? Только для наблюдателя GameCompress появится UAC. Без него останется сканирование папок и журнала.",
+                                "Записать обращения лаунчера и игры к контейнерам и метаданным на этом запуске? Только для наблюдателя GameCompress появится UAC. Без него останется сканирование папок и журнала.",
                             ) {
                             match crate::discovery::Helper::begin(h) {
                                 Ok(v) => Some(v),
@@ -1145,14 +1402,12 @@ impl App {
                             h,
                             "Проверяем образцы игровых ресурсов…",
                             move |_, _| {
-                                let out = Command::new(
-                                    std::env::current_exe()?.with_file_name("GameVault.exe"),
-                                )
-                                .arg("survey")
-                                .arg(root)
-                                .arg(&report)
-                                .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-                                .output()?;
+                                let out = crate::vault_command()?
+                                    .arg("survey")
+                                    .arg(root)
+                                    .arg(&report)
+                                    .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+                                    .output()?;
                                 ensure!(
                                     out.status.success(),
                                     "{}",
@@ -1195,12 +1450,12 @@ impl App {
                 let prompt = if crate::storage::updating(&g) {
                     "Обновление в Steam завершено и игра проверена? После сверки нового архива предыдущий GVA будет удалён."
                 } else {
-                    "Заменить установленную игру архивом? Для запуска понадобится GameCompress. Перед удалением программы верните обычную папку."
+                    "Заменить установленную игру архивом? Запускайте её через GameCompress. Перед удалением программы верните обычную папку."
                 };
                 if question(
                     h,
                     &format!(
-                        "«{}»\n\n{prompt}\n\nПосле полной проверки удалим исходные файлы игры. GVA в steamapps\\GameCompress-{} останется единственной игровой копией. Предварительно сохраните важные данные отдельно. Закройте игру и остановите обновления. Не используйте для игр с античитом, модами или сохранениями внутри папки установки.\n\nПродолжить?",
+                        "«{}»\n\n{prompt}\n\nДля запуска игр из GVA требуется драйвер Dokan. Его можно установить на вкладке «Настройки».\n\nПосле полной проверки удалим исходные файлы игры. GVA в steamapps\\GameCompress-{} останется единственной игровой копией. Предварительно сохраните важные данные отдельно. Закройте игру и остановите обновления. Не используйте для игр с античитом, модами или сохранениями внутри папки установки.\n\nПродолжить?",
                         g.name,
                         g.steam.unwrap_or_default()
                     ),
@@ -1237,13 +1492,7 @@ impl App {
             }
             Vault(cmd) => {
                 let game = self.games.get(i);
-                let dense = game.is_some_and(|g| g.dense);
-                let heat = game
-                    .filter(|g| g.workshop_owner.is_none())
-                    .map(|g| g.file("heat"))
-                    .filter(|p| p.is_file());
-                let covered = game.is_some_and(|g| g.enough());
-                let mut profile = crate::tuning::Profile::default();
+                let mut packing = crate::ranges::Packing::default();
                 let src = if cmd == "pack" {
                     let Some(g) = game else { return Ok(()) };
                     ensure!(g.link.is_none(), "Выберите карточку игры");
@@ -1253,20 +1502,11 @@ impl App {
                     );
                     if !question(
                         h,
-                        "Создать отдельную копию игры? Для уменьшения самой папки используйте «Сжать папку» на вкладке «Обзор». Дождитесь окончания обновлений и закройте игру. Файлы останутся на месте. Для некоторых игр доступен экспериментальный запуск из GVA.",
+                        "Создать отдельную копию игры? Для уменьшения самой папки используйте «Сжать папку» на вкладке «Обзор». Дождитесь окончания обновлений и закройте игру. Файлы останутся на месте.\n\nДля запуска игр из GVA требуется драйвер Dokan. Упаковка и восстановление работают без него.",
                     ) {
                         return Ok(());
                     }
-                    profile.frame_ms = crate::display::budget(g).0;
-                    if let Some(t) = &g.before {
-                        profile.mean_fps = t.avg;
-                        profile.frame_p99_ms = t.p99;
-                        profile.display_hz = t.screen.hz
-                    }
-                    if let Some(t) = g.plan.as_ref().and_then(|p| p.trials.first()) {
-                        profile.plain_mib_s = t.speed;
-                        profile.random_p95_us = t.p95
-                    }
+                    packing = crate::ranges::Packing::for_game(g);
                     g.root.clone()
                 } else {
                     let Some(v) = choose_file(h, false, true, true) else {
@@ -1294,16 +1534,7 @@ impl App {
                 self.work(
                     h,
                     "GameVault  ·  Обработка и проверка архива…",
-                    move |stop, _| {
-                        archive(
-                            cmd,
-                            src,
-                            dst,
-                            None,
-                            stop,
-                            Some((profile, dense, heat, covered)),
-                        )
-                    },
+                    move |stop, _| archive(cmd, src, dst, None, stop, Some(packing)),
                 )
             }
             Archive(cmd) => {
@@ -1488,6 +1719,7 @@ impl App {
                 }
             }
             Launch => {
+                self.games[i].refresh_guard();
                 let g = &self.games[i];
                 let path = if let Some(id) = g.steam {
                     format!("steam://rungameid/{id}")
@@ -1508,6 +1740,9 @@ impl App {
                         > 32,
                     "Не удалось открыть игру или папку"
                 );
+                if self.armed.is_none() && g.first_measurement(g.changed()) {
+                    self.arm_fps(h, i);
+                }
             }
             Test => {
                 if self.games[i].workshop_owner.is_some() {
@@ -1520,24 +1755,35 @@ impl App {
                 );
                 if self.armed == Some(i) {
                     self.armed = None;
+                    if self.games[i].watch {
+                        let side = self.games[i].changed() as usize;
+                        self.games[i].fps_attempted[side] = true;
+                        self.save();
+                    }
+                    self.timer(h);
                     self.status = "Ожидание отключено".into();
                     return Ok(());
                 }
+                let game = &self.games[i];
+                let mode = if !game.fps_presentmon {
+                    "Rust запишет ритм Present для DirectX. Задержка до экрана и от клика в этом режиме не измеряется."
+                } else {
+                    "PresentMon измерит FPS и доступные задержки."
+                };
+                let start = if crate::storage::exists(game) {
+                    "После подтверждения запустите игру из GVA через GameCompress."
+                } else {
+                    "Запустите игру и перейдите к выбранной сцене."
+                };
                 if !question(
                     h,
-                    "Записать 90 секунд следующего игрового фрагмента? После перехода в игру будет 15 секунд на подготовку. Повторите одну сцену с одинаковыми настройками до и после сжатия. После замера останется включено наблюдение за файлами.\n\nБудут включены PresentMon и ETW только для процесса игры. Нужны права администратора или соответствующие разрешения ETW. Замер заменит предыдущий для этой стороны сравнения.",
+                    &format!(
+                        "Записать 90 секунд после 15 секунд в фокусе?\n\n{start} {mode}\n\nДля ETW могут потребоваться дополнительные права Windows. Повторите одну сцену с теми же настройками и режимом замера. Успешный замер заменит предыдущий для этой стороны сравнения."
+                    ),
                 ) {
                     return Ok(());
                 }
-                self.games[i].watch = true;
-                self.armed = Some(i);
-                self.since = Instant::now();
-                self.save();
-                self.timer(h);
-                self.status = format!(
-                    "Ожидаем игру  ·  {}  ·  15 с до записи после перехода в игру",
-                    self.games[i].name
-                );
+                self.arm_fps(h, i);
             }
             Analyse | Deep | Change => {
                 let mut game = self.games[i].clone();
@@ -1708,35 +1954,29 @@ fn archive(
     dst: Option<PathBuf>,
     profile: Option<PathBuf>,
     stop: &AtomicBool,
-    vault: Option<(crate::tuning::Profile, bool, Option<PathBuf>, bool)>,
+    vault: Option<crate::ranges::Packing>,
 ) -> Result<Done> {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
-    let exe = std::env::current_exe()?.with_file_name(if vault.is_some() {
-        "GameVault.exe"
+    let mut c = if vault.is_some() {
+        crate::vault_command()?
     } else {
-        "GamePack.exe"
-    });
-    ensure!(exe.is_file(), "Архиватор отсутствует рядом с лаунчером");
-    let mut c = Command::new(exe);
-    c.arg(cmd).arg(&src);
-    if let Some((p, dense, heat, covered)) = &vault {
-        c.env_remove("GAMEVAULT_HEAT")
-            .env_remove("GAMEVAULT_COVERED");
-        if let Some(path) = heat {
-            c.env("GAMEVAULT_HEAT", path);
-            if *covered {
-                c.env("GAMEVAULT_COVERED", "1");
-            }
-        }
-        if *dense {
-            c.env("GAMEVAULT_DENSE", "1");
-        } else {
-            c.env_remove("GAMEVAULT_DENSE");
-        }
-        c.env("GAMEVAULT_PROFILE", serde_json::to_string(p)?);
+        let exe = std::env::current_exe()?.with_file_name("GamePack.exe");
+        ensure!(exe.is_file(), "Архиватор отсутствует рядом с лаунчером");
+        Command::new(exe)
+    };
+    c.arg(if vault.is_some() && cmd == "unpack" {
+        "unpack-game"
+    } else {
+        cmd
+    })
+    .arg(&src);
+    if cmd == "pack"
+        && let Some(packing) = &vault
+    {
+        packing.configure(&mut c)?;
     }
     if let Some(ref target) = dst {
         ensure!(

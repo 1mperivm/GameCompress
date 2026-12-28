@@ -24,6 +24,9 @@ pub struct Game {
     pub source: String,
     pub steam: Option<u32>,
     pub watch: bool,
+    pub fps_presentmon: bool,
+    pub fps_auto_off: bool,
+    pub fps_attempted: [bool; 2],
     pub cautious: bool,
     pub guard: Option<String>,
     pub fault: Option<String>,
@@ -50,6 +53,20 @@ pub struct Game {
     pub writes: u64,
 }
 impl Game {
+    pub fn first_measurement(&self, after: bool) -> bool {
+        !self.fps_auto_off
+            && !self.fps_presentmon
+            && self.link.is_none()
+            && self.guard.is_none()
+            && self.protection().is_none()
+            && self.workshop_owner.is_none()
+            && !self.fps_attempted[after as usize]
+            && if after {
+                self.after.is_none()
+            } else {
+                self.before.is_none()
+            }
+    }
     pub fn workshop(&self) -> Option<Self> {
         Some(Self {
             root: self.maps()?,
@@ -375,6 +392,9 @@ pub fn discover(mut g: Vec<Game>) -> Vec<Game> {
     g
 }
 pub fn image(pid: u32) -> Option<PathBuf> {
+    if pid == 0 || pid == 4 {
+        return None; // Idle and System cannot be a launched game.
+    }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
@@ -387,10 +407,56 @@ pub fn image(pid: u32) -> Option<PathBuf> {
         (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
     }
 }
-pub fn under(p: &Path, root: &Path) -> bool {
+
+fn volume_path(path: &Path) -> bool {
+    const PREFIX: &[u8] = br"\Device\Volume{";
+    path.as_os_str()
+        .as_encoded_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+}
+
+// QueryFullProcessImageNameW can succeed with an NT device path on a
+// letterless Dokan volume. Resolve only our mount directory, never the EXE.
+fn mount_device(root: &Path) -> Option<PathBuf> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+        GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+    };
+    if !root.file_name()?.to_str()?.starts_with("gva-")
+        || root.parent()? != PathBuf::from(env::var_os("LOCALAPPDATA")?).join(r"GameVault\Mounts")
+    {
+        return None;
+    }
+    let dir = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .ok()?;
+    let mut buf = [0u16; 1024];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            dir.as_raw_handle(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_NT | FILE_NAME_OPENED,
+        )
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let device = PathBuf::from(String::from_utf16(&buf[..len]).ok()?);
+    volume_path(&device).then_some(device)
+}
+
+fn below(p: &Path, root: &Path) -> bool {
     p.to_string_lossy()
         .to_lowercase()
         .starts_with(&(root.to_string_lossy().trim_end_matches('\\').to_lowercase() + r"\"))
+}
+pub fn under(p: &Path, root: &Path) -> bool {
+    below(p, root) || (volume_path(p) && mount_device(root).is_some_and(|dev| below(p, &dev)))
 }
 pub fn foreground() -> Option<(u32, PathBuf)> {
     unsafe {
@@ -424,6 +490,20 @@ pub fn find_pid(roots: &[&Path]) -> Option<u32> {
         CloseHandle(h);
         found
     }
+}
+#[test]
+fn dokan_native_image_matches_only_its_volume() {
+    let volume = Path::new(r"\Device\Volume{123}\");
+    let image = Path::new(r"\DEVICE\Volume{123}\bin\game.exe");
+    assert!(volume_path(image));
+    assert!(!volume_path(Path::new(r"\Device\HarddiskVolume2\game.exe")));
+    assert!(!volume_path(Path::new(r"C:\games\game.exe")));
+    assert!(below(image, volume));
+    assert!(!below(
+        Path::new(r"\Device\Volume{123}-other\game.exe"),
+        volume
+    ));
+    assert!(!below(Path::new(r"\Device\Volume{124}\game.exe"), volume));
 }
 pub fn hardware() -> Result<Vec<(String, String)>> {
     let ps = PathBuf::from(env::var_os("SystemRoot").unwrap())
@@ -467,4 +547,36 @@ $rows|ConvertTo-Json -Compress"#;
     }
     result.extend(rows);
     Ok(result)
+}
+
+#[test]
+fn obsolete_launch_mode_is_ignored_when_loading_old_profiles() -> Result<()> {
+    let games: Vec<Game> =
+        serde_json::from_str(r#"[{"dense":true,"local_view":true},{"local_view":false}]"#)?;
+    assert!(games[0].dense && !games[1].dense);
+    let stored = serde_json::to_value(&games)?;
+    assert!(stored[0].get("local_view").is_none());
+    assert!(stored[1].get("local_view").is_none());
+    Ok(())
+}
+
+#[test]
+fn fps_trials_are_once_per_side_and_survive_restart() -> Result<()> {
+    let mut g: Game = serde_json::from_str("{}")?;
+    assert!(g.first_measurement(false));
+    g.fps_attempted[0] = true;
+    let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g)?)?;
+    assert!(!g.first_measurement(false) && g.first_measurement(true));
+    g.fps_auto_off = true;
+    assert!(!g.first_measurement(true));
+    g.fps_auto_off = false;
+    g.fps_presentmon = true;
+    assert!(!g.first_measurement(true));
+    g.fps_presentmon = false;
+    g.after = Some(Default::default());
+    assert!(!g.first_measurement(true));
+    g.after = None;
+    g.guard = Some("protected".into());
+    assert!(!g.first_measurement(true));
+    Ok(())
 }

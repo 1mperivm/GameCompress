@@ -92,7 +92,7 @@ impl Window {
         let w = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("GameCompress   •   Запись Majestic RP").as_ptr(),
+            wide("GameCompress   •   Запись обращений к файлам").as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -261,7 +261,7 @@ impl Client {
         }
     }
 }
-fn done(dir: &Path) -> bool {
+pub(super) fn done(dir: &Path) -> bool {
     let Ok(mut f) = File::open(dir.join("io.jsonl")) else {
         return false;
     };
@@ -329,7 +329,7 @@ pub(super) fn record(path: PathBuf) -> Result<()> {
         "Ярлык должен указывать на Majestic Launcher.exe"
     );
     let w = unsafe { Window::open()? };
-    w.show("Подтвердите запрос Windows для наблюдателя GameCompress.\r\n\r\nMajestic и игра запускаются с обычными правами.");
+    w.show("Подтвердите запрос Windows для наблюдателя GameCompress.\r\n\r\nЛаунчер и игра запускаются с обычными правами.");
     if !w.pump(30) {
         return Ok(());
     }
@@ -337,7 +337,7 @@ pub(super) fn record(path: PathBuf) -> Result<()> {
     let dir = helper.dir.clone();
     let mut client = Client {
         folder: resources::launcher_data(&l.target)
-            .context("Каталог Majestic")?
+            .context("Каталог лаунчера")?
             .join(r"Multiplayer\logs"),
         ..Default::default()
     };
@@ -388,9 +388,9 @@ pub(super) fn record(path: PathBuf) -> Result<()> {
             } else if game {
                 "GTA V запущена. Можно играть.".into()
             } else if o.launched {
-                "Откройте сервер в Majestic RP и нажмите «Играть».".into()
+                "Выберите сервер в лаунчере и нажмите «Играть».".into()
             } else {
-                "Ожидание Majestic RP. Если он не открылся, запустите его вручную.".into()
+                "Ожидание лаунчера. Если он не открылся, запустите его вручную.".into()
             };
             w.show(&format!("Идёт запись   •   {:02}:{:02}   •   Уникальных путей ресурсов  {}\r\n\r\n{}\r\n\r\nОкно можно свернуть. После выхода из GTA запись сохранится сама.\r\nКрестик завершает запись досрочно. Сжатие отключено.",sec/60,sec%60,l.opened,message));
         }
@@ -516,6 +516,7 @@ mod tests {
         let mut h = Helper {
             dir: d.path().into(),
             offset: 0,
+            play: true,
         };
         assert!(h.read().is_empty());
         assert!(!done(d.path()));
@@ -551,6 +552,7 @@ mod tests {
         o.helper = Some(Helper {
             dir: d.path().into(),
             offset: 0,
+            play: true,
         });
         let data: serde_json::Value =
             serde_json::from_slice(&fs::read(input.join("inventory.json"))?)?;

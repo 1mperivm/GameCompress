@@ -1,9 +1,14 @@
-GameCompress 0.7.0
+GameCompress 0.10.0-dev
 Original project code and artwork are released under the MIT license. See LICENSE.
-The Rust packages and their versions are listed in the three Cargo.lock files.
+The Rust packages and their versions are listed in the four Cargo.lock files.
 Packages built by scripts/package.ps1 include THIRD-PARTY.txt with dependency notices.
 PresentMon 2.6.1 x64 is a separate Intel command line tool distributed with
 the release packages. See PresentMon-LICENSE.txt and https://github.com/GameTechDev/PresentMon
-WinFsp is an optional external runtime and is not included.
+GVA play requires Dokan. Bundled builds carry the unmodified signed Dokan
+2.3.1.1000 x64 installer and the upstream MIT and LGPL notices in Optional/Dokan.
+The corresponding source is distributed separately with the GitHub release.
+Upstream https://github.com/dokan-dev/dokany/tree/v2.3.1.1000
+The optional WinFsp experiment is available only through the CLI.
+WinFsp is not included.
 Windows, Steam, game and launcher names belong to their respective owners.
 No game files, account data or gameplay traces are included.

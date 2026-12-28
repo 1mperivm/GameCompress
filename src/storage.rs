@@ -9,14 +9,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicBool, Ordering},
 };
 use walkdir::WalkDir;
@@ -28,6 +27,8 @@ struct Record {
     root: PathBuf,
     build: u64,
     hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index_hash: Option<String>,
     size: u64,
     original: u64,
     service: bool,
@@ -52,7 +53,12 @@ pub fn updating(g: &Game) -> bool {
 }
 pub fn sizes(g: &Game) -> Option<(u64, u64)> {
     let r = load(g).ok()?;
-    (!r.service && archive(g, &r).metadata().ok()?.len() == r.size).then_some((r.original, r.size))
+    let path = archive(g, &r);
+    if r.service || path.metadata().ok()?.len() != r.size {
+        return None;
+    }
+    let changes = gamevault::changes_bytes(&path).ok()?;
+    Some((r.original, r.size.checked_add(changes)?))
 }
 pub(crate) fn plain(path: &Path) -> Result<()> {
     ensure!(
@@ -79,6 +85,19 @@ fn load(g: &Game) -> Result<Record> {
 fn archive(g: &Game, r: &Record) -> PathBuf {
     slot(g).unwrap().join(format!("{}.gva", r.hash))
 }
+fn require_unused_changes_path(archive: &Path) -> Result<()> {
+    let changes = archive.with_extension("gva.changes");
+    // A previous restore can leave a backup even after the GVA was removed.
+    // Reject every existing entry, including a dangling link.
+    match changes.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Проверьте доступ к {}", changes.display())),
+        Ok(_) => anyhow::bail!(
+            "Для этой версии игры уже есть резервная копия изменений в {}. Чтобы старые сохранения не применились повторно, переместите копию в другое место и повторите упаковку.",
+            changes.display()
+        ),
+    }
+}
 pub(crate) fn digest(f: &mut File) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     io::copy(f, &mut hasher)?;
@@ -99,8 +118,52 @@ fn pin(g: &Game, r: &Record) -> Result<File> {
     );
     Ok(f)
 }
+
+// GVA1 stores [index][BLAKE3(index)][little-endian index length]. Stream the
+// bounded index so launching the game never needs a second copy in memory.
+fn checked_index_hash(f: &mut File) -> Result<String> {
+    const INDEX_LIMIT: u64 = 256 * 1024 * 1024;
+    f.rewind()?;
+    let mut magic = [0; 4];
+    f.read_exact(&mut magic)?;
+    ensure!(&magic == b"GVA1", "Неизвестный формат архива");
+    let end = f.seek(SeekFrom::End(-40))?;
+    let mut stored = [0; 32];
+    let mut len = [0; 8];
+    f.read_exact(&mut stored)?;
+    f.read_exact(&mut len)?;
+    let len = u64::from_le_bytes(len);
+    ensure!(
+        len <= INDEX_LIMIT && len + 4 <= end,
+        "Некорректная длина индекса GVA"
+    );
+    f.seek(SeekFrom::Start(end - len))?;
+    let mut hasher = blake3::Hasher::new();
+    let count = io::copy(&mut f.take(len), &mut hasher)?;
+    let computed = hasher.finalize();
+    ensure!(
+        count == len && computed.as_bytes() == &stored,
+        "Повреждён индекс GVA"
+    );
+    Ok(computed.to_hex().to_string())
+}
+
+// Only for play. The reader verifies each decoded block against the index.
+// Publication, restoration and removal still require full-archive verification.
+fn pin_for_play(g: &Game, r: &Record) -> Result<File> {
+    let Some(expected) = &r.index_hash else {
+        return pin(g, r);
+    };
+    let mut f = locked(&archive(g, r))?;
+    ensure!(
+        f.metadata()?.len() == r.size && checked_index_hash(&mut f)? == *expected,
+        "Размер или индекс архива изменился. Файлы оставлены на месте."
+    );
+    Ok(f)
+}
+
 pub(crate) fn vault(cmd: &str, src: &Path, dst: &Path, g: &Game) -> Result<()> {
-    let mut c = Command::new(std::env::current_exe()?.with_file_name("GameVault.exe"));
+    let mut c = crate::vault_command()?;
     c.creation_flags(CREATE_NO_WINDOW)
         .arg(cmd)
         .arg(src)
@@ -109,24 +172,7 @@ pub(crate) fn vault(cmd: &str, src: &Path, dst: &Path, g: &Game) -> Result<()> {
         .env_remove("GAMEVAULT_HEAT")
         .env_remove("GAMEVAULT_COVERED");
     if cmd == "pack" {
-        if g.dense {
-            c.env("GAMEVAULT_DENSE", "1");
-        }
-        let heat = g.file("heat");
-        if !g.dense && heat.is_file() {
-            c.env("GAMEVAULT_HEAT", heat);
-            if g.enough() {
-                c.env("GAMEVAULT_COVERED", "1");
-            }
-        }
-        let mut profile = crate::tuning::Profile::default();
-        profile.frame_ms = crate::display::budget(g).0;
-        if let Some(t) = &g.before {
-            profile.mean_fps = t.avg;
-            profile.frame_p99_ms = t.p99;
-            profile.display_hz = t.screen.hz;
-        }
-        c.env("GAMEVAULT_PROFILE", serde_json::to_string(&profile)?);
+        crate::ranges::Packing::for_game(g).configure(&mut c)?;
     }
     let out = c.output()?;
     ensure!(
@@ -272,14 +318,51 @@ pub(crate) fn lock_file(path: &Path, base: &Path) -> Result<File> {
     }
     Ok(f)
 }
-fn forget_archive(g: &Game, r: &Record) -> Result<()> {
+fn file_id(f: &File) -> Result<(u64, [u8; 16])> {
+    let mut id = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut id).cast(),
+            size_of_val(&id) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+fn forget_archive(g: &Game, r: &Record, created: Option<&File>) -> Result<()> {
     let p = archive(g, r);
     let mut f = lock_file(&p, &slot(g).unwrap().canonicalize()?)?;
+    if let Some(source) = created {
+        ensure!(file_id(source)? == file_id(&f)?, "Файл архива заменён");
+    }
     ensure!(
         digest(&mut f)? == r.hash,
-        "Предыдущий архив изменён, сохранён отдельно"
+        "Архив изменён, сохранён отдельно"
     );
     dispose(&f)
+}
+
+// Only roll back a new publication while the original installation is intact.
+// The open source handle keeps the file ID alive even if the name is reused.
+fn rollback_publication(
+    g: &Game,
+    r: &Record,
+    created: Option<File>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if let Some(source) = created
+        && let Err(cleanup) = forget_archive(g, r, Some(&source))
+    {
+        return error.context(format!(
+            "Не удалось убрать новый архив. Проверьте {} · {cleanup:#}",
+            archive(g, r).display()
+        ));
+    }
+    error
 }
 fn inventory(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>, u64)> {
     plain(root)?;
@@ -327,6 +410,60 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn publish_and_stage(
+    g: &Game,
+    r: &Record,
+    tmp: &Path,
+    staging: &Path,
+    stop: &AtomicBool,
+    verify: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(File, Option<File>)> {
+    let path = archive(g, r);
+    require_unused_changes_path(&path)?;
+    let created = if path.try_exists()? {
+        None
+    } else {
+        // Same-volume move without overwriting an archive published concurrently.
+        // File::open shares DELETE on Windows, so the handle survives the move.
+        let source = File::open(tmp)?;
+        tempfile::TempPath::try_from_path(tmp)?.persist_noclobber(&path)?;
+        Some(source)
+    };
+    let prepared = (|| -> Result<File> {
+        let hold = pin(g, r)?;
+        verify(&path)?;
+        require_unused_changes_path(&path)?;
+        ensure!(!staging.try_exists()?, "Осталась предыдущая операция");
+        check_stop(stop)?;
+        let dir = slot(g).unwrap();
+        let note = dir.join("RECOVERY.txt");
+        let mut recovery = tempfile::NamedTempFile::new_in(&dir)?;
+        let instructions = format!(
+            "GameCompress Steam {}\r\nGame: {}\r\nArchive: {}\r\nChanges: {}\r\n\
+             If Retiring exists, preserve its files. If current.json is missing and Retiring is intact, move it back to the empty game path.\r\n\
+             Otherwise keep the changes folder next to the verified archive and extract both to a NEW directory.\r\n\
+             GameCompress.exe --vault unpack-game \"{}\" NEW_DIRECTORY\r\n\
+             Compare before merging. Never replace changed files.\r\n",
+            r.appid,
+            g.root.display(),
+            path.display(),
+            path.with_extension("gva.changes").display(),
+            path.display()
+        );
+        std::io::Write::write_all(&mut recovery, instructions.as_bytes())?;
+        recovery.as_file().sync_all()?;
+        recovery.persist(&note)?;
+        check_stop(stop)?;
+        // No fallible work after this rename until the caller owns recovery.
+        fs::rename(&g.root, staging)?;
+        Ok(hold)
+    })();
+    match prepared {
+        Ok(hold) => Ok((hold, created)),
+        Err(e) => Err(rollback_publication(g, r, created, e)),
+    }
+}
+
 pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<String> {
     let id = inspect(g, true)?;
     let dir = slot(g).unwrap();
@@ -356,11 +493,12 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
     vault("pack", &g.root, &tmp, g)?;
     let size = tmp.metadata()?.len();
     ensure!(size < original, "Экономии нет, папка сохранена");
-    let r = Record {
+    let mut r = Record {
         appid: id,
         root: g.root.clone(),
         build,
         hash: digest(&mut locked(&tmp)?)?,
+        index_hash: None,
         size,
         original,
         service: false,
@@ -373,26 +511,10 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
         ready(g, id)? == build && !library::running(&g.root),
         "Игра или версия изменились"
     );
-    let published = !path.try_exists()?;
-    if published {
-        fs::hard_link(&tmp, &path)?;
-        fs::remove_file(&tmp)?;
-    }
-    let _hold = pin(g, &r)?;
-    vault("verify", &path, &g.root, g)?;
     let staging = dir.join("Retiring");
-    ensure!(!staging.try_exists()?, "Осталась предыдущая операция");
-    let note = dir.join("RECOVERY.txt");
-    let mut recovery = tempfile::NamedTempFile::new_in(&dir)?;
-    std::io::Write::write_all(&mut recovery,format!(
-            "GameCompress Steam {id}\r\nGame: {}\r\nArchive: {}\r\nIf Retiring exists, preserve its files. If current.json is missing and Retiring is intact, move it back to the empty game path. Otherwise extract the verified archive to a NEW directory using GameVault.exe unpack and compare before merging. Never replace changed files.\r\n",
-            g.root.display(),
-            path.display()
-        ).as_bytes())?;
-    recovery.as_file().sync_all()?;
-    recovery.persist(&note)?;
-    check_stop(stop)?;
-    fs::rename(&g.root, &staging)?;
+    let (mut hold, created) = publish_and_stage(g, &r, &tmp, &staging, stop, |archive| {
+        vault("verify", archive, &g.root, g)
+    })?;
     let staged = (|| -> Result<_> {
         fs::create_dir(&g.root)?;
         let (files, dirs, n) = inventory(&staging)?;
@@ -407,6 +529,7 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
             })
             .collect::<Result<Vec<_>>>()?;
         vault("compare-install", &path, &staging, g)?;
+        r.index_hash = Some(checked_index_hash(&mut hold)?);
         check_stop(stop)?;
         ensure!(
             ready(g, id)? == build
@@ -415,6 +538,7 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
                 && fs::read_dir(&g.root)?.next().is_none(),
             "Изменения во время упаковки"
         );
+        require_unused_changes_path(&path)?;
         library::save(&metadata(g)?, &r)?;
         Ok((held, dirs))
     })();
@@ -429,11 +553,8 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
             }
             fs::rename(&staging, &g.root)
                 .with_context(|| format!("Верните папку {}", staging.display()))?;
-            drop(_hold);
-            if published {
-                let _ = forget_archive(g, &r);
-            }
-            return Err(e);
+            drop(hold);
+            return Err(rollback_publication(g, &r, created, e));
         }
     };
     for file in held {
@@ -443,7 +564,7 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
         fs::remove_dir(&d).with_context(|| format!("Остались новые файлы · {}", d.display()))?;
     }
     if let Some(prev) = old.filter(|o| o.hash != r.hash) {
-        forget_archive(g, &prev)?;
+        forget_archive(g, &prev, None)?;
     }
     Ok(format!(
         "Готово · {} → {} · запускайте игру через GameCompress",
@@ -452,7 +573,11 @@ pub fn store(g: &Game, stop: &AtomicBool, progress: &dyn Fn(String)) -> Result<S
     ))
 }
 
-pub fn start(g: &Game, progress: &dyn Fn(String)) -> Result<String> {
+pub fn start(
+    g: &Game,
+    progress: &dyn Fn(String),
+    trial: Option<&crate::fps::Trial>,
+) -> Result<String> {
     let id = inspect(g, true)?;
     let r = load(g)?;
     ensure!(!r.service, "Игра распакована для обновления");
@@ -460,8 +585,8 @@ pub fn start(g: &Game, progress: &dyn Fn(String)) -> Result<String> {
         ready(g, id)? == r.build && fs::read_dir(&g.root)?.next().is_none(),
         "Сборка или содержимое папки изменились. Восстановите игру для Steam."
     );
-    let _hold = pin(g, &r)?;
-    play::managed(g, &archive(g, &r), r.build, progress)
+    let _hold = pin_for_play(g, &r)?;
+    play::managed(g, &archive(g, &r), r.build, progress, trial)
 }
 pub fn restore(g: &Game, update: bool, stop: &AtomicBool) -> Result<String> {
     let id = inspect(g, false)?;
@@ -472,6 +597,12 @@ pub fn restore(g: &Game, update: bool, stop: &AtomicBool) -> Result<String> {
         "Игра уже восстановлена. После обновления можно упаковать её повторно."
     );
     let path = archive(g, &r);
+    let pending = path.with_extension("gva.changes").join("pending.txt");
+    ensure!(
+        !pending.try_exists()?,
+        "Не завершено сохранение изменений. Проверьте рабочую папку из файла {}",
+        pending.display()
+    );
     let hold = pin(g, &r)?;
     let dir = slot(g).unwrap();
     let scratch = tempfile::Builder::new()
@@ -481,6 +612,14 @@ pub fn restore(g: &Game, update: bool, stop: &AtomicBool) -> Result<String> {
     check_stop(stop)?;
     vault("unpack", &path, &new, g)?;
     vault("compare-install", &path, &new, g)?;
+    check_stop(stop)?;
+    let changes = path.with_extension("gva.changes");
+    let restored_changes = gamevault::restore_changes(&path, &new).with_context(|| {
+        format!(
+            "Не удалось восстановить изменения игры из {}. Исходная установка сохранена.",
+            changes.display()
+        )
+    })?;
     check_stop(stop)?;
     idle(g, id)?;
     ensure!(!library::running(&g.root), "Закройте игру");
@@ -511,11 +650,26 @@ pub fn restore(g: &Game, update: bool, stop: &AtomicBool) -> Result<String> {
     let mut message = if update {
         "Папка восстановлена. Завершите обновление в Steam, закройте игру и нажмите «Сжать заново». Старый архив сохранён до проверки нового.".to_string()
     } else {
-        vault("compare-install", &path, &g.root, g)?;
-        forget_archive(g, &r)?;
+        if restored_changes {
+            gamevault::verify_changes(&path, &g.root).with_context(|| {
+                format!(
+                    "Проверка восстановленной игры не завершена. Папка игры и архив сохранены. Резервная копия изменений в {}",
+                    changes.display()
+                )
+            })?;
+        } else {
+            vault("compare-install", &path, &g.root, g)?;
+        }
+        forget_archive(g, &r, None)?;
         fs::remove_file(metadata(g)?)?;
         "Обычная установка восстановлена и проверена. Запуск доступен через Steam.".to_string()
     };
+    if restored_changes {
+        message.push_str(&format!(
+            "\n\nИзменения игры восстановлены. Резервная копия сохранена в {}",
+            changes.display()
+        ));
+    }
     if dir.join("Retiring").try_exists()? {
         message.push_str(&format!(
             "\nПроверьте также файлы прерванного переноса в {}",
@@ -562,6 +716,248 @@ mod tests {
         )?;
         Ok(())
     }
+    fn pending(g: &Game) -> Result<(Record, PathBuf, PathBuf)> {
+        let dir = slot(g).unwrap();
+        let tmp = dir.join(r"Packing-test\new.gva");
+        fs::create_dir_all(tmp.parent().unwrap())?;
+        fs::write(&tmp, b"test archive")?;
+        let r = Record {
+            appid: g.steam.unwrap(),
+            root: g.root.clone(),
+            build: 1,
+            hash: digest(&mut locked(&tmp)?)?,
+            index_hash: None,
+            size: tmp.metadata()?.len(),
+            original: 123456,
+            service: false,
+        };
+        Ok((r, tmp, dir.join("Retiring")))
+    }
+
+    fn indexed_archive(g: &Game) -> Result<(Record, PathBuf, Vec<u8>)> {
+        let (mut r, _, _) = pending(g)?;
+        // A single uncompressed byte in file "a".
+        let mut bytes = b"GVA1x".to_vec();
+        let mut index = 1u32.to_le_bytes().to_vec();
+        index.push(b'a');
+        index.extend(1u64.to_le_bytes());
+        index.extend(4u64.to_le_bytes());
+        index.extend(1u32.to_le_bytes());
+        index.extend(1u32.to_le_bytes());
+        index.push(255);
+        index.extend(blake3::hash(b"x").as_bytes());
+        let digest = blake3::hash(&index);
+        bytes.extend_from_slice(&index);
+        bytes.extend(digest.as_bytes());
+        bytes.extend((index.len() as u64).to_le_bytes());
+        r.hash = blake3::hash(&bytes).to_hex().to_string();
+        r.index_hash = Some(digest.to_hex().to_string());
+        r.size = bytes.len() as u64;
+        let path = archive(g, &r);
+        fs::write(&path, &bytes)?;
+        Ok((r, path, bytes))
+    }
+
+    #[test]
+    fn only_play_defers_payload_checks_and_legacy_records_use_full_hash() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (mut r, path, mut bytes) = indexed_archive(&g)?;
+        let hold = pin_for_play(&g, &r)?;
+        assert!(File::options().write(true).open(&path).is_err());
+        drop(hold);
+        bytes[4] = b'y';
+        fs::write(&path, bytes)?;
+        // The block reader checks this byte on demand. Destructive operations
+        // and legacy metadata must still require the whole archive to match.
+        drop(pin_for_play(&g, &r)?);
+        assert!(pin(&g, &r).is_err());
+        assert!(forget_archive(&g, &r, None).is_err() && path.is_file());
+        r.index_hash = None;
+        library::save(&metadata(&g)?, &r)?;
+        let legacy = load(&g)?;
+        assert!(legacy.index_hash.is_none());
+        assert!(pin_for_play(&g, &legacy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn play_rejects_changed_index_footer_header_or_length() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (r, path, bytes) = indexed_archive(&g)?;
+        let footer = bytes.len() - 40;
+        for offset in [0, 9, footer] {
+            let mut changed = bytes.clone();
+            changed[offset] ^= 1;
+            fs::write(&path, changed)?;
+            assert!(pin_for_play(&g, &r).is_err());
+        }
+        for len in [footer as u64, 256 * 1024 * 1024 + 1, u64::MAX] {
+            let mut changed = bytes.clone();
+            changed[footer + 32..].copy_from_slice(&len.to_le_bytes());
+            fs::write(&path, changed)?;
+            assert!(pin_for_play(&g, &r).is_err());
+        }
+        fs::write(&path, &bytes[..bytes.len() - 1])?;
+        assert!(pin_for_play(&g, &r).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn play_compares_recalculated_index_with_saved_record() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (r, path, mut bytes) = indexed_archive(&g)?;
+        let footer = bytes.len() - 40;
+        bytes[9] = b'b';
+        let new_digest = blake3::hash(&bytes[5..footer]);
+        bytes[footer..footer + 32].copy_from_slice(new_digest.as_bytes());
+        fs::write(&path, bytes)?;
+        assert!(pin_for_play(&g, &r).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_include_saved_changes_only_for_active_archive() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (mut r, tmp, _) = pending(&g)?;
+        let path = archive(&g, &r);
+        fs::copy(tmp, &path)?;
+        library::save(&metadata(&g)?, &r)?;
+        assert_eq!(sizes(&g), Some((r.original, r.size)));
+        let changes = path.with_extension("gva.changes");
+        fs::create_dir(&changes)?;
+        fs::write(changes.join("session.gva"), b"changes")?;
+        assert_eq!(sizes(&g), Some((r.original, r.size + 7)));
+        r.service = true;
+        library::save(&metadata(&g)?, &r)?;
+        assert_eq!(sizes(&g), None);
+        Ok(())
+    }
+    #[test]
+    fn old_changes_block_repacking_even_without_the_original_archive() -> Result<()> {
+        for existing in [false, true] {
+            let (_t, g) = fixture()?;
+            let (r, tmp, staging) = pending(&g)?;
+            let path = archive(&g, &r);
+            if existing {
+                fs::copy(&tmp, &path)?;
+            }
+            let changes = path.with_extension("gva.changes");
+            fs::create_dir(&changes)?;
+            let session = changes.join("session.gva");
+            fs::write(&session, b"saved progress")?;
+            let stop = AtomicBool::new(false);
+            let err = publish_and_stage(&g, &r, &tmp, &staging, &stop, |_| {
+                panic!("unexpected publication")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("gva.changes"), "{err:#}");
+            assert_eq!(fs::read(session)?, b"saved progress");
+            assert_eq!(path.try_exists()?, existing);
+            assert!(tmp.is_file() && g.root.join("Dummy.exe").is_file() && !staging.exists());
+        }
+        Ok(())
+    }
+    #[test]
+    fn changes_arriving_during_verify_survive_rollback() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (r, tmp, staging) = pending(&g)?;
+        let path = archive(&g, &r);
+        let changes = path.with_extension("gva.changes");
+        let stop = AtomicBool::new(false);
+        let err = publish_and_stage(&g, &r, &tmp, &staging, &stop, |_| {
+            fs::create_dir(&changes)?;
+            fs::write(changes.join("session.gva"), b"saved progress")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("gva.changes"), "{err:#}");
+        assert_eq!(fs::read(changes.join("session.gva"))?, b"saved progress");
+        assert!(!path.try_exists()? && g.root.join("Dummy.exe").is_file() && !staging.exists());
+        Ok(())
+    }
+    #[test]
+    fn cancel_during_verify_removes_only_new_publication() -> Result<()> {
+        for existing in [false, true] {
+            let (_t, g) = fixture()?;
+            let (r, tmp, staging) = pending(&g)?;
+            let path = archive(&g, &r);
+            let note = slot(&g).unwrap().join("RECOVERY.txt");
+            fs::write(&note, b"previous instruction")?;
+            if existing {
+                fs::copy(&tmp, &path)?;
+            }
+            let stop = AtomicBool::new(false);
+            let err = publish_and_stage(&g, &r, &tmp, &staging, &stop, |p| {
+                assert_eq!(fs::read(p)?, b"test archive");
+                stop.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("Операция отменена"), "{err:#}");
+            assert_eq!(fs::read(note)?, b"previous instruction");
+            assert_eq!(path.try_exists()?, existing);
+            if existing {
+                assert_eq!(fs::read(path)?, b"test archive");
+            }
+            assert!(g.root.join("Dummy.exe").is_file() && !staging.exists() && !exists(&g));
+        }
+        Ok(())
+    }
+    #[test]
+    fn verify_error_removes_new_publication() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (r, tmp, staging) = pending(&g)?;
+        let stop = AtomicBool::new(false);
+        let err = publish_and_stage(&g, &r, &tmp, &staging, &stop, |_| {
+            anyhow::bail!("verification failed")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "verification failed");
+        assert!(!archive(&g, &r).try_exists()?);
+        assert!(g.root.join("Dummy.exe").is_file() && !staging.exists());
+        Ok(())
+    }
+    #[test]
+    fn failed_install_rename_removes_new_publication() -> Result<()> {
+        let (_t, g) = fixture()?;
+        let (r, tmp, staging) = pending(&g)?;
+        // The destination parent does not exist, so only the final rename fails.
+        let missing = staging.join("child");
+        let stop = AtomicBool::new(false);
+        let err = publish_and_stage(&g, &r, &tmp, &missing, &stop, |_| Ok(())).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+        assert!(!archive(&g, &r).try_exists()?);
+        assert!(g.root.join("Dummy.exe").is_file() && !staging.exists());
+        Ok(())
+    }
+    #[test]
+    fn rollback_preserves_replaced_or_modified_archive() -> Result<()> {
+        for replace in [false, true] {
+            let (_t, g) = fixture()?;
+            let (r, tmp, staging) = pending(&g)?;
+            let stop = AtomicBool::new(false);
+            let (hold, created) = publish_and_stage(&g, &r, &tmp, &staging, &stop, |_| Ok(()))?;
+            fs::rename(&staging, &g.root)?;
+            drop(hold);
+            let path = archive(&g, &r);
+            let expected = if replace {
+                // A distinct file can have exactly the same digest.
+                fs::rename(&path, &tmp)?;
+                b"test archive"
+            } else {
+                b"edited bytes"
+            };
+            fs::write(&path, expected)?;
+            let err = rollback_publication(&g, &r, created, anyhow::anyhow!("cancelled"));
+            assert!(err.to_string().contains("Не удалось убрать"), "{err:#}");
+            assert_eq!(fs::read(&path)?, expected);
+            assert!(g.root.join("Dummy.exe").is_file());
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "Uses adjacent GameVault on a generated installation"]
     fn lifecycle() -> Result<()> {
@@ -574,11 +970,13 @@ mod tests {
         let r = load(&g)?;
         let first = archive(&g, &r);
         assert!(first.is_file());
+        assert!(r.index_hash.is_some());
+        drop(pin_for_play(&g, &r)?);
         fake_version(&g, 2)?;
-        assert!(start(&g, &print).is_err());
+        assert!(start(&g, &print, None).is_err());
         fake_version(&g, 1)?;
         fs::write(g.root.join("new.txt"), b"new data")?;
-        assert!(start(&g, &print).is_err());
+        assert!(start(&g, &print, None).is_err());
         println!("{}", restore(&g, true, &stop)?);
         assert!(updating(&g));
         assert!(
@@ -694,7 +1092,7 @@ fn steam_qa() -> Result<()> {
     );
     println!(
         "{}",
-        play::managed(&g, &p, 25604825, &|msg| println!("{msg}"))?
+        play::managed(&g, &p, 25604825, &|msg| println!("{msg}"), None)?
     );
     ensure!(
         fs::read_dir(&g.root)?.next().is_none(),

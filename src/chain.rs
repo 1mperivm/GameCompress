@@ -122,6 +122,7 @@ pub struct Session {
     last: Option<u32>,
     pub root_pid: u32,
     pub game: Option<(u32, PathBuf)>,
+    pub exited: bool,
     cache: HashMap<u32, Option<PathBuf>>,
     probes: Vec<Probe>,
     tried: HashSet<u32>,
@@ -179,6 +180,7 @@ impl Session {
             last: None,
             root_pid: id,
             game: None,
+            exited: false,
             cache: HashMap::new(),
             probes: vec![],
             tried: HashSet::new(),
@@ -186,7 +188,12 @@ impl Session {
             ignored: HashSet::new(),
         }
     }
-    pub fn expires(&self) -> bool {
+    fn renew_search(&mut self, now: Instant) {
+        if self.game.is_none() && !self.exited {
+            self.started = now;
+        }
+    }
+    fn expires(&self) -> bool {
         self.started.elapsed() >= WINDOW
     }
     pub fn left(&self) -> u64 {
@@ -351,23 +358,60 @@ impl Session {
             }
         }
     }
+    fn resume_launcher(&mut self, link: &Link, tree: &HashMap<u32, u32>) {
+        if self.root_pid != 0 && tree.contains_key(&self.root_pid) {
+            return;
+        }
+        // Check already inspected new processes on every poll. Only the initial
+        // single-instance handoff needs to look through pre-existing processes.
+        let mut found = self.cache.iter().find_map(|(&pid, image)| {
+            image
+                .as_ref()
+                .filter(|p| same(p, &link.target))
+                .map(|_| pid)
+        });
+        if found.is_none() && !self.lookup_done {
+            self.lookup_done = true;
+            found = self
+                .old
+                .iter()
+                .copied()
+                .find(|id| library::image(*id).is_some_and(|p| same(&p, &link.target)));
+        }
+        self.root_pid = found.unwrap_or(0);
+        if let Some(pid) = found {
+            self.family.insert(pid);
+            follow(&mut self.family, tree, &self.old);
+            self.renew_search(Instant::now());
+        }
+    }
     pub fn poll(&mut self, link: &mut Link, games: &[Game], watch: bool, fg: u32) -> Result<bool> {
+        let before = (link.download.total, link.download.done);
         self.observed.update(link, &self.family);
+        let changed = before != (link.download.total, link.download.done);
+        if let Some(w) = &mut self.resource_watch {
+            w.poll(link, &self.family, self.exited, changed);
+            if w.updating {
+                self.renew_search(Instant::now());
+            }
+        }
+        if self.exited {
+            return Ok(false);
+        }
         if let Some((pid, p)) = &self.game {
             if !library::image(*pid).is_some_and(|img| same(&img, p)) {
+                if snapshot()?.contains_key(pid) {
+                    // A temporarily inaccessible game is not a confirmed exit.
+                    return Ok(true);
+                }
                 self.end(link);
+                self.game = None;
+                self.exited = true;
                 link.evidence = "Игра закрыта · связь сохранена".into();
                 return Ok(false);
             }
             self.collect(link, watch);
             return Ok(true);
-        }
-        if self.expires() {
-            self.end(link);
-            if link.pending.is_none() {
-                link.evidence = "За 5 минут подходящая игра не найдена".into()
-            }
-            return Ok(false);
         }
         let tree = snapshot()?;
         follow(&mut self.family, &tree, &self.old);
@@ -377,21 +421,17 @@ impl Session {
             if self.old.contains(&pid) || pid == std::process::id() {
                 continue;
             }
-            if !self.cache.contains_key(&pid) || pid == fg {
+            if self.cache.get(&pid).is_none_or(Option::is_none) || pid == fg {
                 self.cache.insert(pid, library::image(pid));
             }
         }
-        // A single-instance shortcut can exit immediately and pass control to a pre-existing launcher.
-        if !self.lookup_done && (!tree.contains_key(&self.root_pid) || self.root_pid == 0) {
-            self.lookup_done = true;
-            self.root_pid = tree
-                .keys()
-                .copied()
-                .find(|id| library::image(*id).is_some_and(|p| same(&p, &link.target)))
-                .unwrap_or(0);
-            if self.root_pid != 0 {
-                self.family.insert(self.root_pid);
+        self.resume_launcher(link, &tree);
+        if self.expires() {
+            self.end(link);
+            if link.pending.is_none() {
+                link.evidence = "За 5 минут подходящая игра не найдена".into()
             }
+            return Ok(false);
         }
         if let Some((pid, p)) = self.select(link, games, fg) {
             self.direct = self.family.contains(&pid);
@@ -535,6 +575,50 @@ mod tests {
         s.started = Instant::now() - Duration::from_secs(301);
         assert!(s.select(&l, &[], 26).is_none());
     }
+    #[test]
+    fn restart_after_update_renews_handoff_to_existing_client() {
+        let mut l = link();
+        let game_path = PathBuf::from(r"D:\Games\Sim\sim.exe");
+        l.linked = Some(game_path.clone());
+        let mut s = Session::new(&l, 10, HashSet::from([9]));
+        s.lookup_done = true;
+        s.started = Instant::now() - Duration::from_secs(301);
+        let mut tree = HashMap::from([(9, 1)]);
+        s.resume_launcher(&l, &tree);
+        assert!(s.expires() && !s.exited);
+        // The launcher restarted under a new PID after the initial search.
+        tree.extend([(11, 1), (12, 11)]);
+        s.cache.insert(11, Some(l.target.clone()));
+        s.resume_launcher(&l, &tree);
+        assert_eq!(s.root_pid, 11);
+        assert!(s.family.contains(&12) && !s.expires());
+        let started = s.started;
+        s.resume_launcher(&l, &tree);
+        assert_eq!(s.started, started);
+        s.cache.insert(12, Some(r"D:\Client\Launcher.exe".into()));
+        assert!(s.select(&l, &[], 12).is_none());
+        assert!(s.select(&l, &[], 12).is_none());
+        // An existing client starts the game outside of the original process tree.
+        s.cache.insert(13, Some(game_path.clone()));
+        assert_eq!(s.select(&l, &[], 0), Some((13, game_path)));
+        assert!(!s.family.contains(&13));
+    }
+
+    #[test]
+    fn update_progress_extends_search_but_does_not_reopen_closed_session() {
+        let l = link();
+        let mut s = Session::new(&l, 0, HashSet::new());
+        let t = Instant::now();
+        s.started = t - Duration::from_secs(370);
+        assert!(s.expires());
+        s.renew_search(t - Duration::from_secs(245));
+        assert!(!s.expires());
+        let last = s.started;
+        s.exited = true;
+        s.renew_search(t);
+        assert_eq!(s.started, last);
+    }
+
     #[test]
     fn indirect_chain_and_ambiguous_window() {
         let l = link();

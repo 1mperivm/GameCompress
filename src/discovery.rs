@@ -254,6 +254,27 @@ impl Observation {
         }
         l.opened = self.opened.len();
     }
+    fn poll_helper(&mut self, l: &mut Link) {
+        let Some(helper) = self.helper.as_mut() else {
+            return;
+        };
+        if !self.launched {
+            // A launcher may restart between two snapshots. Do not attribute
+            // any paths until its identity is confirmed. An expired UI helper
+            // must still let the ordinary per-process probes resume.
+            if !helper.play && recording::done(&helper.dir) {
+                self.helper = None;
+            }
+            return;
+        }
+        let (paths, done) = helper.read_batch();
+        let release = done && !helper.play;
+        self.accept_paths(l, paths);
+        if release {
+            self.helper = None;
+        }
+    }
+
     pub fn update(&mut self, l: &mut Link, family: &HashSet<u32>) {
         let now = Instant::now();
         if self.next.is_some_and(|t| t > now) {
@@ -295,12 +316,9 @@ impl Observation {
                 self.processes.insert(pid, name);
             }
         }
+        self.poll_helper(l);
         if !self.launched {
             return;
-        }
-        if let Some(helper) = self.helper.as_mut() {
-            let found = helper.read();
-            self.accept_paths(l, found);
         }
         let mut refresh = first;
         if first {
@@ -536,7 +554,6 @@ pub fn command() -> Option<Result<()>> {
             Path::new(&a[2]),
             Path::new(&a[3]),
             Path::new(&a[4]),
-            a[1] == "--range-trial",
         ));
     }
     if a.len() < 3 {
@@ -547,7 +564,7 @@ pub fn command() -> Option<Result<()>> {
         if let Err(e) = &r {
             crate::app::info(
                 std::ptr::null_mut(),
-                &format!("Запись Majestic не завершена.\n\n{e:#}"),
+                &format!("Запись обращений к файлам не завершена.\n\n{e:#}"),
             );
         }
         return Some(r);
@@ -673,8 +690,8 @@ fn trace_assets(tag: &str, play: bool) -> Result<()> {
         .stop_if_exist(false)
         .enable(provider)
         .start_and_process();
-    let trace = match session {
-        Ok(v) => v,
+    let mut trace = match session {
+        Ok(v) => Some(v),
         Err(e) => {
             writeln!(out, "{}", serde_json::json!({"error":format!("{e:?}")}))?;
             return Ok(());
@@ -708,6 +725,11 @@ fn trace_assets(tag: &str, play: bool) -> Result<()> {
             }
             last = current;
         }
+        // Stop delivery before taking the final batch so events arriving
+        // during shutdown are not stranded behind the completion marker.
+        if stopping && let Some(trace) = trace.take() {
+            let _ = trace.stop();
+        }
         if stopping || sent.elapsed().as_secs() >= 2 {
             let map = std::mem::take(&mut *hits.lock().unwrap());
             let ms = t.elapsed().as_millis();
@@ -730,8 +752,8 @@ fn trace_assets(tag: &str, play: bool) -> Result<()> {
             400
         }));
     }
-    let _ = trace.stop();
     writeln!(out, "{}", serde_json::json!({"status":"done"}))?;
+    out.flush()?;
     Ok(())
 }
 
@@ -740,6 +762,7 @@ fn trace_assets(tag: &str, play: bool) -> Result<()> {
 pub struct Helper {
     dir: PathBuf,
     offset: u64,
+    play: bool,
 }
 impl Helper {
     pub fn begin(h: windows_sys::Win32::Foundation::HWND) -> Result<Self> {
@@ -753,7 +776,11 @@ impl Helper {
         let dir = library::home().join(format!("scan-{stamp}"));
         fs::create_dir_all(library::home())?;
         fs::create_dir(&dir)?;
-        let helper = Self { dir, offset: 0 };
+        let helper = Self {
+            dir,
+            offset: 0,
+            play,
+        };
         let args = if play {
             format!("--trace-play {stamp}")
         } else {
@@ -783,31 +810,73 @@ impl Helper {
         anyhow::bail!("Наблюдатель не подтвердил готовность")
     }
     fn read(&mut self) -> Vec<PathBuf> {
+        self.read_batch().0
+    }
+
+    // Only release the helper when the cursor itself reaches a complete
+    // done record. A final batch can span several bounded reads.
+    fn read_batch(&mut self) -> (Vec<PathBuf>, bool) {
         let Ok(mut f) = File::open(self.dir.join("io.jsonl")) else {
-            return vec![];
+            return Default::default();
         };
         if f.seek(SeekFrom::Start(self.offset)).is_err() {
-            return vec![];
+            return Default::default();
         }
         let mut buf = vec![];
         if f.take(2 * 1024 * 1024).read_to_end(&mut buf).is_err() {
-            return vec![];
+            return Default::default();
         }
         let Some(n) = buf.iter().rposition(|b| *b == b'\n') else {
-            return vec![];
+            return Default::default();
         };
         self.offset += n as u64 + 1;
-        buf[..n]
-            .split(|b| *b == b'\n')
-            .filter_map(|line| {
-                let v: serde_json::Value = serde_json::from_slice(line).ok()?;
-                Some(PathBuf::from(v.get("path")?.as_str()?))
-            })
-            .collect()
+        let mut paths = Vec::new();
+        for line in buf[..n].split(|b| *b == b'\n') {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v.get("status").and_then(|s| s.as_str()) == Some("done") {
+                return (paths, true);
+            }
+            if let Some(path) = v.get("path").and_then(|p| p.as_str()) {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        (paths, false)
     }
 }
 impl Drop for Helper {
     fn drop(&mut self) {
         let _ = File::create_new(self.dir.join("stop"));
     }
+}
+
+#[test]
+fn completed_ui_helper_keeps_tail_and_releases_probe_slot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("io.jsonl");
+    let mut link = Link::default();
+    let mut observation = Observation {
+        launched: true,
+        helper: Some(Helper {
+            dir: dir.path().to_owned(),
+            offset: 0,
+            play: false,
+        }),
+        ..Default::default()
+    };
+    fs::write(&path, b"{\"status\":\"ready\"}\n{\"path\":\"last.meta")?;
+    observation.poll_helper(&mut link);
+    assert!(observation.helper.is_some());
+    assert_eq!(link.opened, 0);
+    let mut out = File::options().append(true).open(path)?;
+    out.write_all(b"data\"}\n{\"status\":\"done\"}")?;
+    observation.poll_helper(&mut link);
+    assert!(observation.helper.is_some());
+    assert_eq!(link.opened, 1);
+    out.write_all(b"\n")?;
+    observation.poll_helper(&mut link);
+    assert!(observation.helper.is_none());
+    assert!(observation.opened.contains(Path::new("last.metadata")));
+    Ok(())
 }

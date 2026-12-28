@@ -4,6 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     ptr::{self, null_mut},
@@ -17,6 +18,7 @@ const NOT_FOUND: i32 = 0xc0000034u32 as i32;
 const IO_ERROR: i32 = 0xc0000185u32 as i32;
 const EOF: i32 = 0xc0000011u32 as i32;
 const OVERFLOW: i32 = 0x80000005u32 as i32;
+const WRITE_PROTECTED: i32 = 0xc00000a2u32 as i32;
 const DIR: u32 = 16;
 const READONLY: u32 = 1;
 #[repr(C)]
@@ -138,6 +140,61 @@ impl Api {
         })
     }
 }
+// A small set of provider operations and NTSTATUS values is all we retain.
+// No file identifiers, paths, request buffers or per-request logs.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Operation {
+    Open,
+    Read,
+    Create,
+    Write,
+    Overwrite,
+    SetSize,
+    SetBasic,
+    Flush,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Failures(BTreeMap<(Operation, u32), u64>);
+
+impl Failures {
+    fn record(&mut self, op: Operation, status: i32) -> i32 {
+        if status < 0 && status != EOF && status != OVERFLOW {
+            let count = self.0.entry((op, status as u32)).or_default();
+            *count = count.saturating_add(1);
+        }
+        status
+    }
+}
+
+impl std::fmt::Display for Failures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (mut opens, mut reads, mut writes, mut creates) = (0u64, 0u64, 0u64, 0u64);
+        for (&(op, _), &count) in &self.0 {
+            match op {
+                Operation::Open => opens += count,
+                Operation::Read => reads += count,
+                Operation::Create => creates += count,
+                _ => writes += count,
+            }
+        }
+        write!(
+            f,
+            "open_failures={opens} read_failures={reads} write_failures={writes} create_denied={creates} ntstatus="
+        )?;
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        for (i, ((op, status), count)) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{op:?}:0x{status:08X}:{count}")?;
+        }
+        Ok(())
+    }
+}
+
 struct Transport {
     v: Volume,
     acl: Vec<u8>,
@@ -145,11 +202,19 @@ struct Transport {
     stamps: Vec<u64>,
     changes: PathBuf,
     edited: Mutex<HashMap<usize, File>>,
+    failures: Mutex<Failures>,
     free: u64,
 }
 static CTX: OnceLock<Transport> = OnceLock::new();
 fn ctx() -> &'static Transport {
     CTX.get().unwrap()
+}
+fn failures() -> std::sync::MutexGuard<'static, Failures> {
+    ctx().failures.lock().unwrap_or_else(|e| e.into_inner())
+}
+// Successful operations and normal EOF never acquire the diagnostics lock.
+fn failed(op: Operation, status: i32) -> i32 {
+    failures().record(op, status)
 }
 fn info(id: usize) -> Info {
     let c = ctx();
@@ -258,13 +323,13 @@ unsafe extern "C" fn open(
     out: *mut Info,
 ) -> i32 {
     let Some(id) = index(name) else {
-        return NOT_FOUND;
+        return failed(Operation::Open, NOT_FOUND);
     };
     if options & 1 != 0 && !ctx().v.nodes[id].dir {
-        return 0xc0000103u32 as i32;
+        return failed(Operation::Open, 0xc0000103u32 as i32);
     }
     if options & 0x40 != 0 && ctx().v.nodes[id].dir {
-        return 0xc00000bau32 as i32;
+        return failed(Operation::Open, 0xc00000bau32 as i32);
     }
     *context = (id + 1) as Ptr;
     out.write(info(id));
@@ -282,7 +347,7 @@ unsafe extern "C" fn create(
     _: *mut Ptr,
     _: *mut Info,
 ) -> i32 {
-    0xc00000a2u32 as i32
+    failed(Operation::Create, WRITE_PROTECTED)
 }
 unsafe extern "C" fn close(_: Ptr, _: Ptr) {}
 unsafe extern "C" fn metadata(_: Ptr, h: Ptr, out: *mut Info) -> i32 {
@@ -295,22 +360,22 @@ unsafe extern "C" fn metadata(_: Ptr, h: Ptr, out: *mut Info) -> i32 {
 unsafe extern "C" fn read(_: Ptr, h: Ptr, data: Ptr, off: u64, len: u32, bytes: *mut u32) -> i32 {
     *bytes = 0;
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::Read, NOT_FOUND);
     };
     if len == 0 {
         return 0;
     }
     if data.is_null() {
-        return IO_ERROR;
+        return failed(Operation::Read, IO_ERROR);
     }
     let n = &ctx().v.nodes[id];
     if writable(id) {
         let Ok(mut edits) = ctx().edited.lock() else {
-            return IO_ERROR;
+            return failed(Operation::Read, IO_ERROR);
         };
         if let Some(f) = edits.get_mut(&id) {
             let Ok(size) = f.metadata().map(|m| m.len()) else {
-                return IO_ERROR;
+                return failed(Operation::Read, IO_ERROR);
             };
             if off >= size {
                 return EOF;
@@ -321,7 +386,7 @@ unsafe extern "C" fn read(_: Ptr, h: Ptr, data: Ptr, off: u64, len: u32, bytes: 
                 .and_then(|_| f.read_exact(dest))
                 .is_err()
             {
-                return IO_ERROR;
+                return failed(Operation::Read, IO_ERROR);
             }
             *bytes = count as u32;
             return 0;
@@ -337,7 +402,7 @@ unsafe extern "C" fn read(_: Ptr, h: Ptr, data: Ptr, off: u64, len: u32, bytes: 
             *bytes = got as u32;
             0
         }
-        _ => IO_ERROR,
+        _ => failed(Operation::Read, IO_ERROR),
     }
 }
 unsafe extern "C" fn directory(
@@ -471,6 +536,7 @@ impl Mount {
                 stamps,
                 changes,
                 edited: Mutex::new(HashMap::new()),
+                failures: Mutex::default(),
                 free
             })
             .is_ok(),
@@ -622,7 +688,11 @@ pub fn probe(archive: &Path, source: &Path) -> Result<()> {
         count == v.nodes.iter().filter(|n| !n.dir).count(),
         "Files missing: {count}"
     );
-    println!("verified_files={count} {}", v.stats());
+    println!(
+        "verified_files={count} {} {}",
+        v.stats(),
+        failures().clone()
+    );
     Ok(())
 }
 pub fn serve(archive: &Path, signal: &Path, original: &Path) -> Result<()> {
@@ -640,18 +710,21 @@ pub fn serve(archive: &Path, signal: &Path, original: &Path) -> Result<()> {
     f.sync_all()?;
     drop(f);
     println!("ready {}", ctx().v.stats());
-    let mut last = (0, 0, 0, 0);
+    // Keep archive errors separate: a failed archive read can also surface
+    // as a WinFsp read failure. These counters must not be added together.
+    let mut last = None;
     while signal.is_file() {
-        let now = ctx().v.ranges();
-        if now != last {
-            let _ = fs::write(
+        let now = (ctx().v.ranges(), failures().clone());
+        if last.as_ref() != Some(&now) {
+            let ((reads, transferred, archive_bytes, errors), ref diagnostics) = now;
+            if fs::write(
                 signal.with_extension("stats"),
                 format!(
-                    "reads={} transferred={} archive_bytes={} errors={}",
-                    now.0, now.1, now.2, now.3
+                    "reads={reads} transferred={transferred} archive_bytes={archive_bytes} errors={errors} {diagnostics}"
                 ),
-            );
-            last = now;
+            ).is_ok() {
+                last = Some(now);
+            }
         }
         std::thread::sleep(Duration::from_millis(600))
     }
@@ -659,6 +732,7 @@ pub fn serve(archive: &Path, signal: &Path, original: &Path) -> Result<()> {
     let v = &ctx().v;
     println!("{}", v.stats());
     let stats = v.ranges();
+    let diagnostics = failures().clone();
     let mut edits = ctx().edited.lock().unwrap();
     for f in edits.values() {
         f.sync_all()?;
@@ -668,7 +742,7 @@ pub fn serve(archive: &Path, signal: &Path, original: &Path) -> Result<()> {
     }
     edits.clear();
     println!(
-        "errors={} cleaned={} archive_bytes={} transferred={}",
+        "errors={} cleaned={} archive_bytes={} transferred={} {diagnostics}",
         stats.3,
         u8::from(!root.exists()),
         stats.2,
@@ -741,23 +815,23 @@ fn edit(id: usize, truncate: bool, action: impl FnOnce(&mut File) -> Result<()>)
 }
 unsafe extern "C" fn overwrite(_: Ptr, h: Ptr, _: u32, _: u8, _: u64, out: *mut Info) -> i32 {
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::Overwrite, NOT_FOUND);
     };
     if !writable(id) {
-        return DENIED;
+        return failed(Operation::Overwrite, DENIED);
     }
     if edit(id, true, |_| Ok(())).is_err() {
-        return IO_ERROR;
+        return failed(Operation::Overwrite, IO_ERROR);
     }
     out.write(info(id));
     0
 }
 unsafe extern "C" fn set_size(_: Ptr, h: Ptr, n: u64, alloc: u8, out: *mut Info) -> i32 {
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::SetSize, NOT_FOUND);
     };
     if !writable(id) || n > MAX_SIDE {
-        return DENIED;
+        return failed(Operation::SetSize, DENIED);
     }
     if (alloc == 0 || n < info(id).size)
         && edit(id, n == 0, |f| {
@@ -766,7 +840,7 @@ unsafe extern "C" fn set_size(_: Ptr, h: Ptr, n: u64, alloc: u8, out: *mut Info)
         })
         .is_err()
     {
-        return IO_ERROR;
+        return failed(Operation::SetSize, IO_ERROR);
     }
     out.write(info(id));
     0
@@ -782,10 +856,10 @@ unsafe extern "C" fn set_basic(
     out: *mut Info,
 ) -> i32 {
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::SetBasic, NOT_FOUND);
     };
     if !writable(id) {
-        return DENIED;
+        return failed(Operation::SetBasic, DENIED);
     }
     out.write(info(id));
     0
@@ -795,14 +869,14 @@ unsafe extern "C" fn flush(_: Ptr, h: Ptr, out: *mut Info) -> i32 {
         return 0;
     }
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::Flush, NOT_FOUND);
     };
     if ctx()
         .edited
         .lock()
         .is_ok_and(|files| files.get(&id).is_some_and(|f| f.sync_data().is_err()))
     {
-        return IO_ERROR;
+        return failed(Operation::Flush, IO_ERROR);
     }
     if !out.is_null() {
         out.write(info(id));
@@ -822,17 +896,17 @@ unsafe extern "C" fn write(
 ) -> i32 {
     *bytes = 0;
     let Some(id) = handle(h) else {
-        return NOT_FOUND;
+        return failed(Operation::Write, NOT_FOUND);
     };
     if !writable(id) {
-        return DENIED;
+        return failed(Operation::Write, DENIED);
     }
     if len == 0 {
         out.write(info(id));
         return 0;
     }
     if data.is_null() {
-        return IO_ERROR;
+        return failed(Operation::Write, IO_ERROR);
     }
     let result = edit(id, false, |f| {
         let size = f.metadata()?.len();
@@ -855,8 +929,38 @@ unsafe extern "C" fn write(
         Ok(())
     });
     if result.is_err() {
-        return IO_ERROR;
+        return failed(Operation::Write, IO_ERROR);
     }
     out.write(info(id));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_summary_counts_only_failures_and_preserves_return_values() {
+        let mut stats = Failures::default();
+        for status in [0, EOF, OVERFLOW] {
+            assert_eq!(stats.record(Operation::Read, status), status);
+        }
+        assert!(stats.to_string().ends_with("ntstatus=none"));
+        let before = stats.clone();
+        assert_eq!(
+            stats.record(Operation::Create, WRITE_PROTECTED),
+            WRITE_PROTECTED
+        );
+        assert!(stats != before);
+        stats.record(Operation::Open, NOT_FOUND);
+        stats.record(Operation::Read, IO_ERROR);
+        stats.record(Operation::Read, IO_ERROR);
+        stats.record(Operation::Write, DENIED);
+        stats.record(Operation::SetSize, DENIED);
+        stats.record(Operation::Flush, IO_ERROR);
+        assert_eq!(
+            stats.to_string(),
+            "open_failures=1 read_failures=2 write_failures=3 create_denied=1 ntstatus=Open:0xC0000034:1,Read:0xC0000185:2,Create:0xC00000A2:1,Write:0xC0000022:1,SetSize:0xC0000022:1,Flush:0xC0000185:1"
+        );
+    }
 }

@@ -2,7 +2,7 @@
 use crate::{
     app::{
         Action::{self, *},
-        App, Hotspot,
+        App, Hotspot, SETTINGS,
     },
     engine::bytes,
     icons::Icon as I,
@@ -29,6 +29,8 @@ const GOLD: u32 = 0xffc57b;
 const X: i32 = 330;
 const R: i32 = 1114;
 const N: i32 = R - X;
+const DOKAN_REQUIREMENT: &str =
+    "Для запуска игр из GVA требуется драйвер Dokan 2.x x64 версии 2.3.1.1000 или новее.";
 
 struct Ui {
     s: Surface,
@@ -135,19 +137,16 @@ impl Ui {
         self.s.rect([0, 67, W, 1], 0, EDGE);
         self.s.mark(21, 16, 36);
         self.s.left([66, 0, 200, 65], 22, FG, true, "GameCompress");
-        for (t, (x, w, ic, label)) in [
-            (284, 96, I::Grid, "Обзор"),
-            (394, 142, I::Chart, "До и после"),
-            (549, 142, I::Cpu, "Компьютер"),
-            (704, 126, I::Cube, "Архивы"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (id, x, w, ic, label) in [
+            (0, 237, 96, I::Grid, "Обзор"),
+            (1, 338, 132, I::Chart, "До и после"),
+            (2, 475, 137, I::Cpu, "Компьютер"),
+            (3, 617, 108, I::Cube, "Архивы"),
+            (SETTINGS, 730, 127, I::Settings, "Настройки"),
+        ] {
             let b = [x, 10, w, 48];
-            let id = t as u8;
             let hot = self.hit(b, Tab(id));
-            let sel = if a.tab == 4 { t == 0 } else { a.tab == id };
+            let sel = if a.tab == 4 { id == 0 } else { a.tab == id };
             if hot {
                 self.s.rect(b, 9, BTN)
             }
@@ -172,8 +171,8 @@ impl Ui {
             "Тихий режим"
         };
         self.s
-            .rect([863, 30, 7, 7], 4, if a.busy { GOLD } else { ACC });
-        self.s.left([879, 0, 102, 66], 13, MUT, false, status);
+            .rect([873, 30, 7, 7], 4, if a.busy { GOLD } else { ACC });
+        self.s.left([889, 0, 98, 66], 13, MUT, false, status);
         self.ghost([990, 14, 40, 40], I::Help, Help);
         self.s.rect([1040, 24, 1, 20], 0, EDGE);
         self.ghost([1050, 14, 38, 40], I::Minus, Minimize);
@@ -461,7 +460,7 @@ impl Ui {
                     "Рекомендация"
                 },
                 if archive.is_some() {
-                    "Из GVA"
+                    "Dokan"
                 } else if changed {
                     "Есть журнал"
                 } else if g.protection().is_some() {
@@ -717,17 +716,36 @@ impl Ui {
                 true,
                 free,
             );
-            self.s.left(
-                [587, 650, 510, 45],
-                14,
-                MUT,
-                false,
-                if crate::storage::updating(g) {
-                    "После обновления нажмите «Сжать заново» в «Архивах»."
-                } else {
-                    "Запускайте через GameCompress. Перед обновлением верните папку."
-                },
-            );
+            if crate::storage::updating(g) {
+                self.s.left(
+                    [587, 650, 510, 45],
+                    14,
+                    MUT,
+                    false,
+                    "После обновления нажмите «Сжать заново» в «Архивах».",
+                );
+            } else {
+                self.button(
+                    [572, 651, 182, 44],
+                    I::Clock,
+                    if a.armed == Some(a.idx) {
+                        "Не ждать"
+                    } else {
+                        "Замер 90 с"
+                    },
+                    Test,
+                    false,
+                    free && g.protection().is_none() && g.guard.is_none(),
+                );
+                self.button(
+                    [766, 651, 348, 44],
+                    I::Play,
+                    "Запустить из GVA",
+                    PlayArchive,
+                    false,
+                    free && g.protection().is_none() && g.guard.is_none(),
+                );
+            }
             return;
         }
         let allow = g.protection().is_none();
@@ -787,8 +805,66 @@ impl Ui {
         self.s.left([X, 89, N, 43], 29, FG, true, title);
         self.s.left([X, 136, N, 27], 15, MUT, false, sub);
     }
-    fn compare(&mut self, g: &Game) {
-        self.page_title("До и после", &g.name);
+    fn compare(&mut self, app: &App, g: &Game) {
+        self.s.left([X, 89, 287, 43], 29, FG, true, "До и после");
+        self.s.left([X, 136, 331, 27], 15, MUT, false, &g.name);
+        let free = !app.busy && app.armed != Some(app.idx);
+        let (full_a, full_b) = (g.before.as_ref(), g.after.as_ref());
+        let tail_a = full_a.and_then(|t| t.from_65.as_deref());
+        let tail_b = full_b.and_then(|t| t.from_65.as_deref());
+        let can_trim = tail_a.is_some() || tail_b.is_some();
+        let trimmed = can_trim && app.tail_fps;
+        if can_trim {
+            self.button(
+                [557, 90, 187, 39],
+                I::Chart,
+                if trimmed {
+                    "С 65-й секунды"
+                } else {
+                    "Все 90 секунд"
+                },
+                TailFps,
+                trimmed,
+                true,
+            );
+        }
+        self.button(
+            [757, 90, 149, 39],
+            I::Pulse,
+            "Rust FPS",
+            NativeFps(true),
+            !g.fps_presentmon,
+            free,
+        );
+        self.button(
+            [918, 90, 196, 39],
+            I::Chart,
+            "PresentMon",
+            NativeFps(false),
+            g.fps_presentmon,
+            free,
+        );
+        if !g.fps_presentmon {
+            self.s.text(
+                [664, 134, 384, 30],
+                14,
+                MUT,
+                false,
+                Align::Right,
+                "Автозамер при первом запуске до и после",
+            );
+            self.toggle(1060, 139, !g.fps_auto_off, AutoFps, !app.busy);
+        } else {
+            self.s.text(
+                [664, 134, 450, 30],
+                14,
+                MUT,
+                false,
+                Align::Right,
+                "Ручной замер FPS и доступных задержек",
+            );
+        }
+        let sizes = crate::storage::sizes(g);
         self.s.panel([X, 182, N, 393], 14, PANEL, EDGE);
         for (x, l) in [
             (352, "Показатель"),
@@ -797,9 +873,18 @@ impl Ui {
         ] {
             self.s.left([x, 188, 220, 36], 15, MUT, true, l)
         }
-        let (a, b) = (g.before.as_ref(), g.after.as_ref());
+        let (a, b) = if trimmed {
+            (tail_a, tail_b)
+        } else {
+            (full_a, full_b)
+        };
+        let trial = full_b.and_then(|t| t.trial_bytes);
         for (i, key) in [
-            "Размер на диске",
+            if trial.is_some() {
+                "Оригинал / копия GVA"
+            } else {
+                "Размер на диске"
+            },
             "Средний FPS",
             "1% low, FPS",
             "Минимум / максимум FPS",
@@ -822,9 +907,12 @@ impl Ui {
                 (
                     650,
                     a,
-                    g.size_before.or_else(|| g.plan.as_ref().map(|p| p.size)),
+                    sizes
+                        .map(|p| p.0)
+                        .or(g.size_before)
+                        .or_else(|| g.plan.as_ref().map(|p| p.size)),
                 ),
-                (875, b, g.size_after),
+                (875, b, trial.or(sizes.map(|p| p.1)).or(g.size_after)),
             ] {
                 let v = if i == 0 {
                     sz.map(bytes).unwrap_or_else(|| "—".into())
@@ -847,12 +935,15 @@ impl Ui {
             }
         }
         let note=match (a,b){
+        (None,_)|(_,None) if trimmed=>"С 65-й секунды показаны только новые замеры. Для пустого столбца нужен повторный замер.".into(),
+        (Some(a),Some(b)) if a.native!=b.native=>"Выбраны разные способы записи FPS. Для сравнения повторите замер одним способом.".into(),
         (Some(a),Some(b)) if a.exe!=b.exe||a.screen.label()!=b.screen.label()=>"Разные процессы или настройки монитора. Повторите замер.".into(),
         (Some(a),Some(_)) if a.p99*a.avg>4000.=>"До сжатия были сильные просадки. Повторите одну сцену для надёжного сравнения.".into(),
         (Some(_),Some(b)) if b.p99*b.avg>4000.=>"После сжатия были сильные просадки. Повторите замер или распакуйте папку.".into(),
         (Some(a),Some(b))=>format!("FPS   {:+.1}%     ·     1% low   {:+.1}%     ·     p99   {:+.2} мс",(b.avg/a.avg-1.)*100.,(b.low/a.low-1.)*100.,b.p99-a.p99),
         _ if g.protection().is_some()=>"В защитном режиме сбор FPS и обращений к файлам отключён.".into(),
-        _=>"Сравнивайте одну и ту же сцену. Данные о кликах доступны только при поддержке PresentMon.".into()
+        _ if !g.fps_presentmon=>"Rust измеряет интервалы Present в DirectX. Для замера задержек выберите PresentMon.".into(),
+        _=>"Сравнивайте одну и ту же сцену. Данные о кликах зависят от поддержки игры.".into()
     };
         self.s.icon(I::Info, X + 2, 601, 18, BLUE);
         self.s
@@ -1095,6 +1186,185 @@ impl Ui {
         );
         self.toggle(1048, 645, a.auto, Auto, !a.busy);
     }
+    fn settings(&mut self, a: &App) {
+        self.page_title(
+            "Настройки",
+            "Проверка обновлений и скачивание выполняются только по вашей команде.",
+        );
+        self.s.text(
+            [751, 95, 293, 32],
+            14,
+            MUT,
+            false,
+            Align::Right,
+            "Запускать в трее вместе с Windows",
+        );
+        self.toggle(1060, 100, a.auto, Auto, !a.busy);
+
+        self.s.panel([X, 178, N, 125], 14, PANEL, EDGE);
+        self.heading(353, 192, I::Pulse, "Счётчик в игре");
+        self.s.text(
+            [623, 190, 405, 28],
+            14,
+            MUT,
+            false,
+            Align::Right,
+            "FPS и 1% low  ·  замер Rust в оконном режиме",
+        );
+        self.toggle(1048, 193, a.hud.0, HudCorner(0), !a.busy);
+        for (i, label) in [
+            "Слева сверху",
+            "Справа сверху",
+            "Слева снизу",
+            "Справа снизу",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let corner = i as u8 + 1;
+            let x = 353 + i as i32 * 187;
+            let b = [x, 240, 175, 42];
+            let hot = !a.busy && self.hit(b, HudCorner(corner));
+            let sel = a.hud.0 && a.hud.1 == corner;
+            self.s.panel(
+                b,
+                9,
+                if sel {
+                    TINT
+                } else if hot {
+                    HOVER
+                } else {
+                    BTN
+                },
+                if sel { ACC } else { EDGE },
+            );
+            let col = if sel { ACC } else { FG };
+            self.s.panel([x + 13, 253, 21, 15], 3, PANEL, col);
+            self.s.rect(
+                [
+                    x + if i % 2 == 0 { 16 } else { 24 },
+                    if i < 2 { 256 } else { 262 },
+                    7,
+                    3,
+                ],
+                1,
+                col,
+            );
+            self.s.left([x + 44, 240, 130, 42], 14, col, true, label);
+        }
+        self.s.panel([X, 315, N, 112], 14, PANEL, EDGE);
+        self.heading(353, 329, I::Cube, "GameCompress");
+        self.s.text(
+            [752, 329, 338, 25],
+            15,
+            ACC,
+            true,
+            Align::Right,
+            concat!("Версия ", env!("CARGO_PKG_VERSION")),
+        );
+        self.button(
+            [353, 368, 235, 40],
+            I::Reload,
+            "Проверить обновления",
+            CheckLauncher,
+            false,
+            !a.busy,
+        );
+        self.button(
+            [600, 368, 222, 40],
+            I::Down,
+            "Скачать обновление",
+            UpdateLauncher,
+            false,
+            !a.busy,
+        );
+        self.s.text(
+            [828, 371, 204, 33],
+            14,
+            MUT,
+            false,
+            Align::Right,
+            "Разрешить UAC для FPS",
+        );
+        self.toggle(1048, 377, a.fps_uac, FpsUac, !a.busy);
+        self.s.panel([X, 439, N, 169], 14, PANEL, EDGE);
+        self.heading(353, 453, I::Drive, "Dokan · запуск игр");
+        if let Some(s) = &a.dokan {
+            let installed = s.installed.is_some();
+            let mut state = match &s.installed {
+                Some(v) if s.running => format!("Версия {v} · запущен"),
+                Some(v) => format!("Версия {v} · остановлен"),
+                None if s.can_install => "Не установлен".into(),
+                None => "Статус неизвестен".into(),
+            };
+            if let Some(v) = &s.available {
+                state.push_str(&format!("  ·  Доступна версия {v}"));
+            }
+            self.s.text(
+                [618, 453, 472, 25],
+                15,
+                if s.running { ACC } else { MUT },
+                true,
+                Align::Right,
+                &state,
+            );
+            self.s
+                .left([353, 485, 737, 25], 15, FG, false, DOKAN_REQUIREMENT);
+            self.s.left([353,511,737,25],14,MUT,false,if installed{"Тест сверит три диапазона с данными архива без запуска игры."}else{"Установите драйвер один раз с подтверждением Windows. Упаковка доступна без него."});
+            self.button(
+                [353, 550, 235, 40],
+                I::Reload,
+                "Проверить обновления",
+                CheckDokan,
+                false,
+                !a.busy,
+            );
+            let install = a.can_install_dokan();
+            if install {
+                self.button(
+                    [600, 550, 222, 40],
+                    I::Shield,
+                    if installed {
+                        "Обновить Dokan"
+                    } else {
+                        "Установить Dokan"
+                    },
+                    InstallDokan,
+                    true,
+                    !a.busy,
+                );
+            }
+            if installed {
+                self.button(
+                    [if install { 834 } else { 600 }, 550, 180, 40],
+                    I::Pulse,
+                    "Тест чтения",
+                    ProbeDokan,
+                    false,
+                    !a.busy,
+                );
+            }
+        }
+
+        self.s.panel([X, 620, N, 75], 14, PANEL, EDGE);
+        self.s.icon(I::Info, 353, 647, 19, ACC);
+        self.button(
+            [945, 638, 145, 37],
+            I::Expand,
+            "Подробнее",
+            Diagnostics,
+            false,
+            !a.diagnostic.is_empty(),
+        );
+        self.s.text(
+            [386, 632, 540, 51],
+            15,
+            MUT,
+            false,
+            Align::Paragraph,
+            &a.diagnostic,
+        );
+    }
     fn archives(&mut self, a: &App) {
         let b = [X, 92, N, 171];
         self.s.gradient(b, 16, 0xff192838, 0xff184842, 1.);
@@ -1114,11 +1384,11 @@ impl Ui {
             let detail = if updating {
                 "Папка восстановлена. После обновления в Steam проверьте игру и сожмите её заново."
             } else if managed {
-                "Хранится в GVA. Запускайте здесь. Перед обновлением верните файлы для Steam."
+                "Запуск из GVA через Dokan. Перед обновлением верните файлы для Steam."
             } else if !safe {
                 "Режим недоступен для защищённых игр или при активном сжатии Windows."
             } else {
-                "Только GVA · после сверки заменяет файлы игры архивом. Запуск через GameCompress."
+                "После проверки заменим файлы игры архивом GVA. Для запуска понадобится Dokan."
             };
             self.s.left([351, 148, 742, 31], 15, FG, false, detail);
             if !managed || updating {
@@ -1214,17 +1484,32 @@ impl Ui {
         }
         self.s.panel([X, 280, N, 200], 14, PANEL, EDGE);
         self.heading(351, 299, I::Cube, "GameVault  ·  .gva");
-        if let Some(game) = a.games.get(a.idx) {
+        let selected = a.games.get(a.idx);
+        let playable = selected.is_some_and(|g| {
+            g.link.is_none()
+                && g.workshop_owner.is_none()
+                && g.guard.is_none()
+                && g.protection().is_none()
+        });
+        self.button(
+            [609, 294, 190, 36],
+            I::Settings,
+            "Настройки Dokan",
+            Tab(SETTINGS),
+            false,
+            true,
+        );
+        if let Some(game) = selected {
             self.s.text(
-                [715, 295, 312, 34],
+                [840, 295, 193, 34],
                 14,
                 if game.dense { ACC } else { MUT },
                 true,
                 Align::Right,
                 if game.dense {
-                    "Приоритет размера"
+                    "Только максимум"
                 } else {
-                    "Автоподбор для ПК"
+                    "По частоте чтения"
                 },
             );
             self.toggle(1048, 301, game.dense, Dense, !a.busy);
@@ -1234,15 +1519,14 @@ impl Ui {
             15,
             MUT,
             false,
-            "Отдельная копия · эти инструменты сохраняют исходную папку игры.",
+            if selected.is_some_and(|g| g.dense) {
+                "Все данные сжимаются блоками до 256 КиБ. Профиль чтений не применяется."
+            } else {
+                "Часто читаемые участки — по 32 КиБ. Остальные — до 256 КиБ с полным поиском."
+            },
         );
-        self.s.left(
-            [351, 367, 737, 26],
-            15,
-            MUT,
-            false,
-            "Переключатель режима сжатия действует и для переноса игр Steam в GVA.",
-        );
+        self.s
+            .left([351, 367, 737, 26], 15, MUT, false, DOKAN_REQUIREMENT);
         self.s.panel([X, 498, N, 197], 14, PANEL, EDGE);
         self.heading(351, 518, I::File, "GamePack  ·  .gpk");
         self.s.left(
@@ -1259,12 +1543,6 @@ impl Ui {
             false,
             "Проверка распаковывает данные в памяти и сверяет контрольную сумму.",
         );
-        let playable = a.games.get(a.idx).is_some_and(|g| {
-            g.link.is_none()
-                && g.workshop_owner.is_none()
-                && g.guard.is_none()
-                && g.protection().is_none()
-        });
         self.button(
             [918, 411, 174, 44],
             I::Play,
@@ -1331,14 +1609,16 @@ impl Ui {
                 l.download.needed
             )
         } else if let Some(c) = session {
-            if managed && c.resource_watch.as_ref().is_some_and(|w| w.waiting) {
-                "Ожидаем 30 секунд покоя перед повторной упаковкой".into()
-            } else if c.resource_watch.as_ref().is_some_and(|w| w.update) {
-                "Изменения лаунчера или ресурсов · ожидаем выхода".into()
-            } else if c.game.is_some() {
+            if c.game.is_some() {
                 "Игра запущена".to_string()
-            } else if managed && c.expires() {
-                "Ждём закрытия игры и лаунчера".into()
+            } else if managed && c.exited {
+                if c.resource_watch.as_ref().is_some_and(|w| w.waiting()) {
+                    "Ждём 30 секунд покоя перед повторной упаковкой".into()
+                } else {
+                    "Ждём закрытия лаунчера и завершения обновлений".into()
+                }
+            } else if c.resource_watch.as_ref().is_some_and(|w| w.updating) {
+                "Обновление · после него ждём игру ещё 5 минут".into()
             } else {
                 format!(
                     "Поиск игры  ·  {} мин {:02} с",
@@ -1526,12 +1806,14 @@ impl Ui {
             self.hardware(a)
         } else if a.tab == 3 {
             self.archives(a)
+        } else if a.tab == SETTINGS {
+            self.settings(a)
         } else if let Some(g) = a.games.get(a.idx).filter(|g| g.link.is_some()) {
             self.shortcut(a, g, g.link.as_ref().unwrap())
         } else if let Some(g) = a.games.get(a.idx) {
             let changed = g.changed();
             match a.tab {
-                1 => self.compare(g),
+                1 => self.compare(a, g),
                 4 if g.plan.is_some() => self.details(a, g, changed),
                 _ => self.overview(a, g, changed),
             }
@@ -1706,7 +1988,14 @@ fn preview() {
         let folder = std::env::current_dir().unwrap().join("docs");
         std::fs::create_dir_all(&folder).unwrap();
         let out = GetDC(null_mut());
-        for (name, tab, scale) in [("launcher", 0, 1.0)] {
+        a.dokan = Some(crate::drivers::status());
+        a.diagnostic = a.dokan.as_ref().unwrap().message.clone();
+        a.hud = (true, 1);
+        for (name, tab, scale) in [
+            ("launcher", 0, 1.0),
+            ("settings", SETTINGS, 1.),
+            ("comparison", 1, 1.),
+        ] {
             a.tab = tab;
             a.scale = scale;
             let dc = CreateCompatibleDC(out);

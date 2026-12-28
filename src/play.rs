@@ -16,12 +16,6 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-#[derive(Clone, Copy)]
-enum Transport {
-    Game,
-    Cache,
-    Ranges,
-}
 struct Provider {
     child: Child,
     control: PathBuf,
@@ -33,23 +27,25 @@ impl Provider {
         root: Option<&Path>,
         profile: &crate::tuning::Profile,
     ) -> Result<(Self, PathBuf)> {
-        Self::start_mode(archive, root, profile, Transport::Game)
+        Self::open(archive, root, profile, false)
     }
-    fn start_mode(
+    fn open(
         archive: &Path,
         root: Option<&Path>,
         profile: &crate::tuning::Profile,
-        mode: Transport,
+        record: bool,
     ) -> Result<(Self, PathBuf)> {
+        crate::drivers::require()?;
         let dir = tempfile::tempdir()?;
         let control = dir.path().join("mount");
-        let p = Command::new(std::env::current_exe()?.with_file_name("GameVault.exe"))
+        let mut cmd = crate::vault_command()?;
+        cmd.env_remove("GAMEVAULT_RECORD_HEAT");
+        if record {
+            cmd.env("GAMEVAULT_RECORD_HEAT", dir.path().join("ranges.json"));
+        }
+        let p = cmd
             .env("GAMEVAULT_PROFILE", serde_json::to_string(profile)?)
-            .arg(match mode {
-                Transport::Game => "stream",
-                Transport::Cache => "cache-stream",
-                Transport::Ranges => "cache-range",
-            })
+            .arg("dokan-game")
             .arg(archive)
             .arg(&control)
             .args(root)
@@ -101,6 +97,14 @@ impl Provider {
         if let Some(mut f) = self.child.stderr.take() {
             f.read_to_string(&mut err)?;
         }
+        // Keep only aggregate counters for the latest session, never game paths.
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let dir = PathBuf::from(base).join("GameVault");
+            if let Ok(mut f) = tempfile::NamedTempFile::new_in(&dir) {
+                let _ = writeln!(f, "exit={}\n{}", status.code().unwrap_or(-1), log);
+                let _ = f.persist(dir.join("last-dokan.log"));
+            }
+        }
         Ok((status.success(), log, err))
     }
     fn finish(&mut self) -> Result<String> {
@@ -124,7 +128,11 @@ impl Provider {
             value("errors=") == Some(0),
             "Во время игры возникли ошибки чтения"
         );
-        Ok("Игра закрыта · временные файлы удалены".to_owned())
+        Ok(if value("changes=").unwrap_or_default() > 0 {
+            "Игра закрыта · изменения сохранены рядом с GVA".to_owned()
+        } else {
+            "Игра закрыта · временные файлы удалены".to_owned()
+        })
     }
 }
 impl Drop for Provider {
@@ -228,94 +236,6 @@ fn junction(link: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-// Keep the updater's writable tree on NTFS. Only the directory containing the
-// large resources is served by WinFsp. Retain the session's local changes.
-struct CacheView {
-    root: PathBuf,
-    link: PathBuf,
-    target: PathBuf,
-    staged: u64,
-}
-impl CacheView {
-    fn stage(mount: &Path, assets: &Path) -> Result<Self> {
-        let leaf = assets.file_name().context("Missing resource directory")?;
-        let target = mount.join(leaf);
-        ensure!(target.is_dir(), "Missing assets");
-        let base = mount
-            .parent()
-            .and_then(Path::parent)
-            .context("Mount root")?
-            .join("Sessions");
-        fs::create_dir_all(&base)?;
-        crate::storage::plain(&base)?;
-        let root = base.join(mount.file_name().context("Mount name")?);
-        fs::create_dir(&root)?;
-        let mut staged = 0u64;
-        // Never follow another mount or silently expand a second resource tree.
-        for item in walkdir::WalkDir::new(mount)
-            .follow_root_links(true)
-            .follow_links(false)
-            .min_depth(1)
-            .into_iter()
-            .filter_entry(|e| e.path() != target)
-        {
-            let entry = item?;
-            let src = entry.path();
-            crate::storage::plain(src)?;
-            let dst = root.join(src.strip_prefix(mount)?);
-            if entry.file_type().is_dir() {
-                fs::create_dir(dst)?;
-            } else {
-                let size = entry.metadata()?.len();
-                staged = staged.checked_add(size).context("Size overflow")?;
-                ensure!(
-                    entry.file_type().is_file()
-                        && size <= 8 << 20
-                        && staged <= 64 << 20
-                        && !src
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("resource")),
-                    "Unexpected content outside resource directory"
-                );
-                let mut from = fs::File::open(src)?;
-                let mut to = fs::File::create_new(dst)?;
-                ensure!(
-                    std::io::copy(&mut from, &mut to)? == size,
-                    "Short settings file"
-                );
-                to.set_modified(from.metadata()?.modified()?)?;
-            }
-        }
-        let view = Self {
-            link: root.join(leaf),
-            root,
-            target,
-            staged,
-        };
-        junction(&view.link, &view.target)?;
-        Ok(view)
-    }
-    fn disconnect(&self) -> Result<()> {
-        match self.link.symlink_metadata() {
-            Ok(m) => {
-                ensure!(
-                    m.file_attributes() & 0x400 != 0 && fs::read_link(&self.link)? == self.target,
-                    "Unexpected session path"
-                );
-                fs::remove_dir(&self.link)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
-    }
-}
-impl Drop for CacheView {
-    fn drop(&mut self) {
-        let _ = self.disconnect();
-    }
-}
-
 pub(crate) fn manifest(root: &Path, id: u32) -> Result<u64> {
     let common = root.parent().context("Steam")?;
     ensure!(
@@ -353,22 +273,83 @@ pub fn run(
     archive: &Path,
     exe: Option<&Path>,
     progress: &dyn Fn(String),
+    trial: Option<&crate::fps::Trial>,
 ) -> Result<String> {
-    session(game, archive, exe, progress, None)
+    session(game, archive, exe, progress, trial, None)
+}
+
+/// Opt-in local QA. Uses the same verification, Steam swap, process detection,
+/// ETW worker and rollback as the launcher. No access to other UI instances.
+#[cfg(feature = "qa-steam")]
+pub(crate) fn benchmark() -> Result<()> {
+    let mut args = std::env::args_os().skip(2);
+    let id = args
+        .next()
+        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+        .context("Steam app ID")?;
+    let archive = PathBuf::from(args.next().context("External GVA")?);
+    ensure!(
+        args.next().is_none()
+            && archive.is_absolute()
+            && archive.is_file()
+            && archive
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("gva")),
+        "Expected an absolute local GVA"
+    );
+    let mut games = library::load()?;
+    ensure!(
+        games.len() == 1 && games[0].steam == Some(id),
+        "Use a separate, single-game test profile"
+    );
+    let mut game = games.remove(0);
+    game.refresh_guard();
+    ensure!(
+        game.link.is_none()
+            && game.workshop_owner.is_none()
+            && game.guard.is_none()
+            && game.protection().is_none()
+            && !crate::storage::exists(&game)
+            && !game.changed()
+            && !game.watch
+            && game.first_measurement(true),
+        "Not eligible for Steam test"
+    );
+    manifest(&game.root, id)?;
+    let trial = crate::fps::Trial::new(&game);
+    let msg = run(
+        &game,
+        &archive,
+        None,
+        &|line| println!("{line}"),
+        Some(&trial),
+    )?;
+    println!("{msg}");
+    let mut result = trial.result()?;
+    result.trial_bytes = archive
+        .metadata()?
+        .len()
+        .checked_add(gamevault::changes_bytes(&archive)?);
+    game.after = Some(result);
+    game.fps_attempted[1] = true;
+    library::save(&library::home().join("games.json"), &vec![game])?;
+    Ok(())
 }
 pub(crate) fn managed(
     game: &Game,
     archive: &Path,
     build: u64,
     progress: &dyn Fn(String),
+    trial: Option<&crate::fps::Trial>,
 ) -> Result<String> {
-    session(game, archive, None, progress, Some(build))
+    session(game, archive, None, progress, trial, Some(build))
 }
 fn session(
     game: &Game,
     archive: &Path,
     exe: Option<&Path>,
     progress: &dyn Fn(String),
+    trial: Option<&crate::fps::Trial>,
     build: Option<u64>,
 ) -> Result<String> {
     let root = &game.root;
@@ -394,8 +375,10 @@ fn session(
         profile.display_hz = t.screen.hz;
         profile.frame_p99_ms = t.p99;
     }
-    let (mut provider, mount) =
-        Provider::start(archive, build.is_none().then_some(root), &profile)?;
+    let original = build.is_none().then_some(root.as_path());
+    progress("Подключаем GVA через Dokan…".into());
+    let history = crate::ranges::session_path(game);
+    let (mut provider, mount) = Provider::open(archive, original, &profile, history.is_some())?;
     progress("Архив подключён · ожидаем запуска игры…".into());
     ensure!(
         !library::running(root) && !protection::checker(),
@@ -435,11 +418,19 @@ fn session(
                 }
                 ensure!(
                     now.elapsed().as_secs() < 120,
-                    "Игра не запустилась за 2 минуты"
+                    "За 2 минуты не удалось определить процесс игры Steam."
                 );
                 thread::sleep(Duration::from_secs(1));
             };
-            progress("Игра запущена из GVA · после выхода отключим архив".into());
+            let _capture = trial.map(|t| t.attach(&mount));
+            progress(
+                if trial.is_some() {
+                    "Игра из GVA · замер после 15 с в фокусе"
+                } else {
+                    "Игра запущена из GVA · после выхода отключим архив"
+                }
+                .into(),
+            );
             let started = Instant::now();
             loop {
                 // Wait on a single process in the steady state. Recheck both
@@ -493,7 +484,12 @@ fn session(
             format!("Проверьте восстановление папки! См. {}", swap.dir.display())
         })?;
         drop(swap);
-        result?;
+        if let Err(game_error) = result {
+            provider
+                .finish()
+                .with_context(|| format!("{game_error:#}"))?;
+            return Err(game_error);
+        }
     } else {
         let rel = exe.context("Выберите игру")?.strip_prefix(root)?;
         ensure!(
@@ -508,7 +504,15 @@ fn session(
         let mut child = Command::new(&path)
             .current_dir(path.parent().unwrap())
             .spawn()?;
-        progress("Игра запущена из GVA · дождитесь выхода".into());
+        let _capture = trial.map(|t| t.attach(&mount));
+        progress(
+            if trial.is_some() {
+                "Игра из GVA · замер после 15 с в фокусе"
+            } else {
+                "Игра запущена из GVA · дождитесь выхода"
+            }
+            .into(),
+        );
         let status = child.wait()?;
         loop {
             thread::sleep(Duration::from_secs(3));
@@ -516,15 +520,36 @@ fn session(
                 break;
             }
         }
-        ensure!(status.success(), "Игра завершилась с кодом {status}")
+        if !status.success() {
+            provider
+                .finish()
+                .with_context(|| format!("Игра завершилась с кодом {status}"))?;
+            bail!("Игра завершилась с кодом {status}")
+        }
     }
-    provider.finish()
+    let mut msg = provider.finish()?;
+    // A profile is a hint, never a reason to interrupt Steam restoration or
+    // report a failed save. Do not mix in failed launches or updated builds.
+    if let Some(path) = history {
+        let report = provider._dir.path().join("ranges.json");
+        if crate::ranges::session_path(game).as_ref() == Some(&path) {
+            match crate::ranges::publish(&report, &path) {
+                Ok(()) => msg.push_str(" · профиль чтения обновлён"),
+                Err(_) => msg.push_str(" · профиль чтения не обновлён"),
+            }
+        }
+    }
+    Ok(msg)
 }
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "Uses Windows Cloud Files and adjacent GameVault in an isolated folder"]
+    #[ignore = "Uses Dokan and the built-in worker in an isolated folder"]
     fn stream_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("Test game");
@@ -534,7 +559,7 @@ mod tests {
         let seed = format!("{:?}", Instant::now()).into_bytes().repeat(10000);
         fs::write(&file, &seed)?;
         ensure!(
-            Command::new(std::env::current_exe()?.with_file_name("GameVault.exe"))
+            crate::vault_command()?
                 .arg("pack")
                 .arg(&root)
                 .arg(&archive)
@@ -592,12 +617,7 @@ mod tests {
 
 // Explicit test only. Use an existing verified archive and the cache discovered
 // by this launcher. Never mount its executable, the game or a service.
-pub(crate) fn cache_trial(
-    shortcut: &Path,
-    archive: &Path,
-    report: &Path,
-    ranges: bool,
-) -> Result<()> {
+pub(crate) fn cache_trial(shortcut: &Path, archive: &Path, report: &Path) -> Result<()> {
     ensure!(
         report.is_absolute() && archive.is_absolute() && archive.is_file(),
         "Invalid test paths"
@@ -612,7 +632,7 @@ pub(crate) fn cache_trial(
         l.target
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("Majestic Launcher.exe")),
-        "This test expects the Majestic shortcut"
+        "This test expects the supported launcher shortcut"
     );
     let assets = crate::resources::suggest(&l.target).context("No current resource folder")?;
     let root = assets.parent().context("No cache parent")?;
@@ -633,7 +653,7 @@ pub(crate) fn cache_trial(
     }
     ensure!(
         !crate::resources::busy(l),
-        "Close Majestic and GTA before starting"
+        "Close the launcher and game before starting"
     );
     fs::create_dir(report)?;
     let mut trace = fs::File::create_new(report.join("trial.log"))?;
@@ -645,27 +665,13 @@ pub(crate) fn cache_trial(
     client.read(0, true);
     let mut profile = crate::tuning::Profile::default();
     profile.frame_ms = crate::display::budget(&g).0;
-    let mode = if ranges {
-        Transport::Ranges
-    } else {
-        Transport::Cache
-    };
-    let (mut provider, mount) = Provider::start_mode(archive, Some(root), &profile, mode)?;
+    let (mut provider, mount) = Provider::start(archive, Some(root), &profile)?;
     writeln!(trace, "mount={}", mount.display())?;
     ensure!(
         !crate::resources::busy(l),
         "Application started while comparing. No swap."
     );
-    let view = if ranges {
-        Some(CacheView::stage(&mount, &assets)?)
-    } else {
-        None
-    };
-    if let Some(v) = &view {
-        writeln!(trace, "settings={} staged={}", v.root.display(), v.staged)?;
-    }
-    ensure!(!crate::resources::busy(l), "Launcher opened while staging");
-    let swap = Swap::attach(root, view.as_ref().map_or(&mount, |v| &v.root))?;
+    let swap = Swap::attach(root, &mount)?;
     writeln!(trace, "original={}", swap.backup().display())?;
     trace.sync_all()?;
     ensure!(
@@ -736,9 +742,6 @@ pub(crate) fn cache_trial(
         "Check restored cache"
     );
     let _ = writeln!(trace, "restored={}", root.display());
-    if let Some(v) = &view {
-        v.disconnect()?;
-    }
     let (ok, log, err) = provider.stop_and_report()?;
     let loaded = client.stages.iter().any(|(_, s)| *s == "loaded");
     let connected = client.stages.iter().any(|(_, s)| *s == "connected");
@@ -777,7 +780,7 @@ fn cache_trial_fixture() -> Result<()> {
     fs::write(&c, b"old")?;
     let ts = a.metadata()?.last_write_time();
     let arc = dir.path().join("example.gva");
-    let status = Command::new(std::env::current_exe()?.with_file_name("GameVault.exe"))
+    let status = crate::vault_command()?
         .creation_flags(CREATE_NO_WINDOW)
         .env("GAMEVAULT_DENSE", "1")
         .arg("pack")
@@ -785,8 +788,7 @@ fn cache_trial_fixture() -> Result<()> {
         .arg(&arc)
         .status()?;
     ensure!(status.success(), "Pack test");
-    let (mut provider, mount) =
-        Provider::start_mode(&arc, Some(&cache), &Default::default(), Transport::Cache)?;
+    let (mut provider, mount) = Provider::start(&arc, Some(&cache), &Default::default())?;
     {
         let swap = Swap::attach(&cache, &mount)?;
         assert_eq!(a.metadata()?.last_write_time(), ts);
@@ -803,99 +805,13 @@ fn cache_trial_fixture() -> Result<()> {
     assert_eq!(fs::read(&c)?, b"old");
     let (ok, log, err) = provider.stop_and_report()?;
     println!("{log} {err}");
-    ensure!(
-        ok && log.contains("errors=0 cleaned=0"),
-        "Changed files expected"
-    );
-    assert_eq!(fs::read(mount.join("server/live.metadata"))?, b"new");
-    assert_eq!(fs::read(mount.join("server/update.resource"))?, b"patched");
-    assert_eq!(fs::read(mount.join("server/new.dat"))?, b"extra");
-    ensure!(
-        !mount.join("server/main.resource").exists(),
-        "Unchanged file left"
-    );
-    for f in ["live.metadata", "update.resource", "new.dat"] {
-        fs::remove_file(mount.join("server").join(f))?;
-    }
-    fs::remove_dir(mount.join("server"))?;
-    fs::remove_dir(mount)?;
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "Disposable cache projection with the optional WinFsp adapter"]
-fn range_cache_fixture() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let cache = dir.path().join("cache");
-    let inner = cache.join("server");
-    fs::create_dir_all(&inner)?;
-    let a = inner.join("main.resource");
-    let c = inner.join(".local_storage");
-    let dat = cache.join("dlccache/test.dat");
-    fs::create_dir(cache.join("dlccache"))?;
-    fs::write(&dat, b"original")?;
-    let data: Vec<_> = (0..1_200_000u32).map(|i| (i % 251) as u8).collect();
-    fs::write(&a, &data)?;
-    fs::write(&c, b"old")?;
-    let ts = a.metadata()?.last_write_time();
-    let arc = dir.path().join("example.gva");
-    let status = Command::new(std::env::current_exe()?.with_file_name("GameVault.exe"))
-        .creation_flags(CREATE_NO_WINDOW)
-        .env("GAMEVAULT_DENSE", "1")
-        .arg("pack")
-        .arg(&cache)
-        .arg(&arc)
-        .status()?;
-    ensure!(status.success(), "Pack test");
-    let (mut provider, mount) =
-        Provider::start_mode(&arc, Some(&cache), &Default::default(), Transport::Ranges)?;
-    let changes = mount
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("Changes")
-        .join(mount.file_name().unwrap());
-    let view = CacheView::stage(&mount, &inner)?;
-    assert_eq!(view.staged, 8);
-    {
-        let swap = Swap::attach(&cache, &view.root)?;
-        assert_eq!(fs::read(&dat)?, b"original");
-        fs::remove_file(&dat)?;
-        fs::write(&dat, b"new")?;
-        fs::rename(&dat, dat.with_extension("tmp"))?;
-        assert_eq!(a.metadata()?.last_write_time(), ts);
-        assert!(swap.matches(&cache));
-        assert_eq!(fs::read(&a)?, data);
-        assert_eq!(fs::read(&c)?, b"old");
-        fs::write(&c, b"new-value")?;
-        assert_eq!(fs::read(&c)?, b"new-value");
-        assert!(fs::write(&a, b"should fail").is_err());
-        assert_eq!(fs::read(&a)?, data);
-        swap.restore()?;
-    }
-    assert_eq!(fs::read(&a)?, data);
-    assert_eq!(fs::read(&c)?, b"old");
-    assert_eq!(fs::read(&dat)?, b"original");
-    view.disconnect()?;
-    let tmp = view.root.join("dlccache/test.tmp");
-    assert_eq!(fs::read(&tmp)?, b"new");
-    fs::remove_file(tmp)?;
-    fs::remove_dir(view.root.join("dlccache"))?;
-    fs::remove_dir(&view.root)?;
-    let (ok, log, err) = provider.stop_and_report()?;
-    println!("{log} {err}");
-    ensure!(
-        ok && log.contains("errors=0 cleaned=1"),
-        "Check provider shutdown"
-    );
-    assert_eq!(
-        fs::read(changes.join("server/.local_storage"))?,
-        b"new-value"
-    );
-    fs::remove_file(changes.join("server/.local_storage"))?;
-    fs::remove_dir(changes.join("server"))?;
-    fs::remove_dir(changes)?;
+    ensure!(ok && log.contains("errors=0 cleaned=1"), "Save failed");
+    ensure!(!mount.try_exists()?, "Volume still present");
+    let (mut second, view) = Provider::start(&arc, Some(&cache), &Default::default())?;
+    assert_eq!(fs::read(view.join("server/live.metadata"))?, b"new");
+    assert_eq!(fs::read(view.join("server/update.resource"))?, b"patched");
+    assert_eq!(fs::read(view.join("server/new.dat"))?, b"extra");
+    assert_eq!(fs::read(view.join("server/main.resource"))?, data);
+    second.finish()?;
     Ok(())
 }

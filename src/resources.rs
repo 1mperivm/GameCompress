@@ -538,8 +538,8 @@ pub struct Watch {
     paths: Vec<PathBuf>,
     seen: Vec<Option<(u64, u64)>>,
     idle: Option<Instant>,
-    pub update: bool,
-    pub waiting: bool,
+    pub updating: bool,
+    pub ready: bool,
 }
 impl Watch {
     pub fn new(l: &Link) -> Self {
@@ -551,34 +551,70 @@ impl Watch {
             seen: fingerprint(&paths),
             paths,
             idle: None,
-            update: false,
-            waiting: false,
+            updating: false,
+            ready: false,
         }
     }
-    fn observe(&mut self, now: Instant, running: bool, updater: bool, changed: bool) -> bool {
-        self.update |= updater || changed;
-        self.waiting = !running && !updater;
-        if running || updater || changed {
+    pub fn waiting(&self) -> bool {
+        self.idle.is_some()
+    }
+    // Silence during a launcher handoff does not mean that the game exited.
+    fn observe(&mut self, now: Instant, exited: bool, busy: bool, updater: bool, changed: bool) {
+        self.updating = updater || changed;
+        if !exited || busy || self.updating {
             self.idle = None;
-            return false;
+        } else {
+            self.idle.get_or_insert(now);
         }
-        now.saturating_duration_since(*self.idle.get_or_insert(now)) >= Duration::from_secs(30)
+        self.ready = self
+            .idle
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(30));
     }
     pub fn poll(
         &mut self,
         l: &Link,
         family: &std::collections::HashSet<u32>,
-        active_game: bool,
-    ) -> bool {
+        exited: bool,
+        download_changed: bool,
+    ) {
         let now = fingerprint(&self.paths);
         let changed = self.seen != now;
         self.seen = now;
         let (running, update) = flags(l, Some(family));
         self.observe(
             Instant::now(),
-            running || active_game || crate::protection::checker(),
+            exited,
+            running || (exited && crate::protection::checker()),
             update,
-            changed,
-        )
+            changed || download_changed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn handoff_silence_never_counts_towards_repacking() {
+        let mut w = Watch::new(&Link::default());
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        // A launcher update followed by several minutes in a second client.
+        w.observe(at(0), false, true, true, false);
+        w.observe(at(40), false, false, false, false);
+        w.observe(at(299), false, false, false, false);
+        assert!(!w.waiting() && !w.ready);
+        w.observe(at(300), false, true, false, false);
+        w.observe(at(900), true, false, false, false);
+        assert!(w.waiting() && !w.ready);
+        w.observe(at(925), true, false, false, true);
+        assert!(!w.waiting());
+        w.observe(at(930), true, false, false, false);
+        w.observe(at(959), true, false, false, false);
+        assert!(!w.ready);
+        w.observe(at(960), true, false, false, false);
+        assert!(w.ready);
+        w.observe(at(961), true, true, false, false);
+        assert!(!w.ready);
     }
 }

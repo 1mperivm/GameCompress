@@ -233,6 +233,7 @@ pub enum Align {
     Left,
     Mid,
     Right,
+    Paragraph,
 }
 struct Label {
     bounds: Box2,
@@ -420,7 +421,7 @@ impl Surface {
                     bottom: pos(y + h),
                 };
                 let align = match l.align {
-                    Align::Left => DT_LEFT,
+                    Align::Left | Align::Paragraph => DT_LEFT,
                     Align::Right => DT_RIGHT,
                     Align::Mid => DT_CENTER,
                 };
@@ -460,14 +461,22 @@ impl Surface {
                     let old = SelectObject(dc, font);
                     let mut ext = windows_sys::Win32::Foundation::SIZE::default();
                     GetTextExtentPoint32W(dc, msg.as_ptr(), (msg.len() - 1) as i32, &mut ext);
-                    if size <= min || ext.cx <= r.right - r.left {
+                    if matches!(l.align, Align::Paragraph)
+                        || size <= min
+                        || ext.cx <= r.right - r.left
+                    {
                         SetTextColor(dc, bgr(l.color));
+                        let layout = if matches!(l.align, Align::Paragraph) {
+                            DT_WORDBREAK | DT_EDITCONTROL
+                        } else {
+                            DT_SINGLELINE | DT_VCENTER
+                        };
                         DrawTextW(
                             dc,
                             msg.as_ptr(),
                             -1,
                             &mut r,
-                            align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            align | layout | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
                         SelectObject(dc, old);
                         break;

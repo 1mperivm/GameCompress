@@ -36,7 +36,7 @@ pub fn run(root: &Path, out: &Path) -> Result<()> {
                 f.seek(SeekFrom::Start(offset))?;
                 f.read_exact(&mut src)?;
                 n += src.len();
-                c += encode_best(&mut enc, &src).0.len() + 49;
+                c += encode_best(&mut enc, &src, false).0.len() + 49;
             }
             ensure!(f.metadata()?.len() == size, "Resource changed");
             Ok((size, n, c))
